@@ -1,24 +1,45 @@
 Hammerspace Autodeployment Script for KVM-based cluster deployment
 
 Overview
-This script automates the deployment of a full Hammerspace cluster on a KVM host.
-It validates environment configuration, prepares per-node data, and launches all VMs.
+This script automates the deployment of a Hammerspace cluster (standalone Anvil or HA pair, plus DSX nodes) on a KVM host.
+It validates the environment, prepares per-node data, launches all VMs and can wait until the cluster is up.
 
-Requirments: 
-installer.yaml definition of the Hammerspace Cluster which is setting up the Hammerspace Appliance after the VM was started
-hammerspace qcow2 image, exact naming and other additional options are configured as variables in the deploy.sh script
+Requirements:
+- installer.yaml: definition of the Hammerspace cluster, which sets up the Hammerspace appliance after the VM was started
+- Hammerspace qcow2 image (this version tested with 5.3.1-1242 on Rocky Linux 10.3; 5.1 and 5.2 ran with
+  the previous version of the script)
+- KVM host with virt-install, a Linux bridge (default br0), yq (mikefarah v4), qemu-img, dosfstools, curl; dig (bind-utils) for the DNS check
+- run as root
 
 Key Features:
-- Works with Rocky 9 / RHEL 9 and Ubuntu 22.04 or later
+- Works with Rocky / RHEL 9 and 10 and Ubuntu 22.04 or later
 - Automatic detection of KVM bridges and STP configuration
+- DNS check of all nodes (A and PTR record, IP already in use) – information only, never aborts
+- Node root disks are thin qcow2 overlays on the base image: a deployment takes seconds and a few MB
+- VNC protected with a password (default: cluster.password from the YAML, first 8 characters)
+- Verify that the cluster is up via the management API, optionally waiting for the installation
+- Cleanup of VMs, node directories, libvirt storage pools and UEFI NVRAM, with a preview and a prompt
 - Snap-based yq auto-detection and fix for Ubuntu
 - Interactive or fully automatic (--force) modes
-- cleanup-only mode (--cleanup)
 
 Command Line Options
---help Displays usage instructions and exits.
---force Skips all interactive prompts and runs in non-interactive mode. Useful for automated environments or CI/CD usage.
---cleanup Removes previously deployed Hammerspace VMs and directories only.No new deployment is performed.
+--config FILE      Installer YAML (default: installer.yaml next to the script)
+--image FILE       Hammerspace qcow2 base image (default: HSIMAGE in deploy.sh, next to the script)
+--vnc-password PW  VNC password (default: cluster.password from the YAML, 'none' = no password)
+--uefi             Experimental: UEFI firmware (OVMF, Secure Boot off) instead of BIOS, see Notes
+--force            Skips all interactive prompts and runs in non-interactive mode
+--check            Only runs the checks (KVM, STP, firewall, DNS), no deployment
+--verify           Only checks whether the deployed Hammerspace is up and prints its URL
+--wait             Waits up to 45 minutes until Hammerspace is up (after a deployment, or with --verify)
+--cleanup          Removes all Hammerspace VMs, node directories and libvirt pools below the script
+                   directory. Shows everything first and asks; base images are kept
+--help             Displays usage instructions and exits
+
+Examples
+./deploy.sh                                       deploy installer.yaml with the default image
+./deploy.sh --config installer-cluster.yaml --wait   deploy and wait until the cluster is up
+./deploy.sh --verify                              is the cluster up? prints https://<IP>:8443
+./deploy.sh --cleanup                             show and remove everything deployed
 
 Deployment Workflow
 
@@ -26,19 +47,37 @@ Deployment Workflow
 - Checks KVM kernel modules, virt-install availability, and bridge setup.
 
 2. STP / Edge-Port Check
-- Warns if STP is enabled on bridge (delays VM networking).
+- Warns if STP is enabled on the bridge (delays VM networking).
 
 3. Firewall Overview
-- Displays current firewall configuration and VNC port reminder.
+- Displays the current firewall configuration.
 
-4. yq Installation / Snap Fix
-- Ensures yq is installed and usable even in snap sandbox.
+4. DNS Check
+- Compares hostname and IP of every node with its A and PTR record and pings IPs of nodes that do not exist yet.
 
-5. Cleanup (optional)
-- Removes existing Hammerspace VMs and related directories.
+5. Cleanup
+- Removes existing VMs, directories and libvirt pools of the nodes in the YAML (asks first unless --force).
 
 6. Configuration & Deployment
-- Creates per-node YAMLs, config drives, and runs virt-install for each VM.
+- Creates per-node YAMLs, qcow2 overlays on the base image, config drives, and runs virt-install for each VM.
 
-7. Summary & VNC Ports
-- Displays VM list and their active VNC ports.
+7. Summary, VNC Ports and Verify
+- Displays the VM list and VNC ports. With --wait it waits until the management API answers.
+
+Verify
+--verify logs in to https://<IP>:8443/mgmt/v1.2/rest/login as admin with cluster.password from the YAML.
+<IP> is the cluster VIP (cluster.metadata.ips) or, without one, the IP of the Anvil.
+- "EULA not accepted" or a successful login: the cluster is up and the password works.
+  Accept the EULA once in the web UI.
+- "Access denied.": the API is up, but the password from the YAML was not accepted.
+The password is passed to curl via stdin, not on the command line.
+
+Notes
+- Keep the base image unchanged and in place as long as a VM deployed from it exists: the node disks are
+  overlays and read from it.
+- UEFI (--uefi) is experimental. With 5.3.1-1242 the VM boots via UEFI, but EFI/rocky/grubenv in the image
+  lacks "net.ifnames=0 biosdevname=0 console=ttyS0,115200n8" (present in /boot/grub2/grubenv for BIOS).
+  The NIC is then not named eth0 and the installer stops with "Device eth0 in pd-first-boot.cfg does not exist".
+  Use BIOS (default).
+- VNC only uses the first 8 characters of a password.
+- virt-install creates a libvirt storage pool per node directory; --cleanup removes these as well.
