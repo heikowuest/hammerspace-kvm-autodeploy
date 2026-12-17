@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
 
 #############################################
 #  Hammerspace Autodeployment Script        #
@@ -7,14 +7,18 @@ set -euo pipefail
 #                                           #
 #  Original concept: Heiko Wüst             #
 #  AI-assisted automation: ChatGPT (OpenAI) #
+#  and Claude (Anthropic)                   #
 #############################################
+
+SCRIPT_VERSION="2026-12-17.5"
 
 #############################################
 #                 CONFIG
 #############################################
 
-INSTALLERSOURCE="./installer.yaml"
-HSIMAGE="./hammerspace-5.1.40-449.qcow2"
+# Defaults, relative to the script directory. Override with --config / --image.
+INSTALLERSOURCE="installer.yaml"
+HSIMAGE="hammerspace-5.3.1-1242.qcow2"
 CONFIG_DRIVE_IMAGE="config-drive.img"
 MOUNT_POINT="/mnt/configdrive"
 
@@ -31,9 +35,29 @@ DSX_VM_DISK_DATA_SIZE=50
 
 VM_OS_VARIANT="centos8"
 VM_IMPORT="--import"
-VM_GRAPHICS="vnc,listen=0.0.0.0"
+VM_VNC_LISTEN="0.0.0.0"
 VM_CONSOLE="pty,target_type=serial"
 VM_VIDEO="virtio"
+
+# Firmware: bios (default) or uefi (--uefi). UEFI runs without Secure Boot:
+# the Hammerspace kernel is not signed with a key the firmware knows.
+# Tested 2026-12-17 with 5.3.1-1242: UEFI boots, but EFI/rocky/grubenv in the image lacks
+# "net.ifnames=0 biosdevname=0 console=ttyS0,115200n8" (present in /boot/grub2/grubenv),
+# so the NIC is not eth0 and the installer fails. Use BIOS.
+BOOT_MODE="bios"
+VM_BOOT_UEFI="uefi,firmware.feature0.name=secure-boot,firmware.feature0.enabled=no"
+
+# VNC password: empty = cluster.password from the installer YAML, "none" = no password.
+# VNC only uses the first 8 characters.
+VNC_PASSWORD=""
+
+# Verify (--verify / --wait): login against the management API of the cluster VIP
+# (cluster.metadata.ips) or, without a VIP, the Anvil node IP.
+# "EULA not accepted" counts as up: the API runs and the password was accepted.
+VERIFY_USER="admin"
+VERIFY_PORT=8443
+VERIFY_TIMEOUT=2700     # seconds --wait waits for the cluster
+VERIFY_INTERVAL=30      # seconds between checks
 
 #############################################
 #              LOGGING / ERROR
@@ -50,32 +74,125 @@ log_cmd() {
     done
 }
 
+CD_MOUNTED=false
+
+release_config_drive() {
+    if [[ "$CD_MOUNTED" == "true" ]]; then
+        umount "$MOUNT_POINT" 2>/dev/null || umount -l "$MOUNT_POINT" 2>/dev/null \
+            || warn "Could not unmount $MOUNT_POINT"
+        CD_MOUNTED=false
+    fi
+}
+
+on_exit() {
+    local rc=$?
+    release_config_drive
+    exit "$rc"
+}
+
+trap on_exit EXIT
+trap 'err "Command failed (line $LINENO): $BASH_COMMAND"' ERR
+
 #############################################
-#              CORE CHECKS
+#              ARGUMENTS
 #############################################
 
 show_help() {
     cat <<EOF
-Usage: sudo ./deploy.sh [OPTIONS]
+deploy.sh $SCRIPT_VERSION
+
+Usage: ./deploy.sh [OPTIONS]     (run as root)
 
 Options:
-  --force             Skip all interactive prompts (non-interactive mode)
-  --cleanup           Only remove existing Hammerspace VMs and directories
-  --help              Show this help message and exit
+  --config FILE         Installer YAML (default: $INSTALLERSOURCE next to the script)
+  --image FILE          Hammerspace qcow2 base image (default: $HSIMAGE next to the script)
+  --vnc-password PW     VNC password (default: cluster.password from the YAML, 'none' = no password)
+  --uefi                Experimental: boot the VMs with UEFI firmware (OVMF, without Secure Boot).
+                        Fails with 5.3.1-1242: the image's EFI grubenv lacks net.ifnames=0, the NIC
+                        is not named eth0 and the installer stops ("Device eth0 ... does not exist").
+  --force               Skip all interactive prompts (non-interactive mode)
+  --check               Only run the checks (KVM, STP, firewall, DNS) and exit
+  --verify              Only check whether the deployed Hammerspace is up (API login) and exit
+  --wait                Wait up to $((VERIFY_TIMEOUT / 60)) min until Hammerspace is up: after a deployment,
+                        or together with --verify
+  --cleanup             Remove all Hammerspace VMs, node directories and libvirt pools
+                        below the script directory (shows everything and asks first)
+  --help                Show this help message and exit
 
+The node disks are qcow2 overlays on the base image: keep the base image unchanged
+and in place as long as a VM deployed from it exists.
 EOF
     exit 0
 }
+
+parse_args() {
+    FORCE=false
+    CLEANUP_ONLY=false
+    CHECK_ONLY=false
+    VERIFY_ONLY=false
+    WAIT=false
+    CONFIG_SET=false
+    IMAGE_SET=false
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --help|-h)       show_help ;;
+            --force)         FORCE=true ;;
+            --cleanup)       CLEANUP_ONLY=true ;;
+            --check)         CHECK_ONLY=true ;;
+            --uefi)          BOOT_MODE="uefi" ;;
+            --verify)        VERIFY_ONLY=true ;;
+            --wait)          WAIT=true ;;
+            --config)        [[ $# -ge 2 ]] || { err "--config needs a file"; exit 1; }
+                             INSTALLERSOURCE="$2"; CONFIG_SET=true; shift ;;
+            --config=*)      INSTALLERSOURCE="${1#*=}"; CONFIG_SET=true ;;
+            --image)         [[ $# -ge 2 ]] || { err "--image needs a file"; exit 1; }
+                             HSIMAGE="$2"; IMAGE_SET=true; shift ;;
+            --image=*)       HSIMAGE="${1#*=}"; IMAGE_SET=true ;;
+            --vnc-password)  [[ $# -ge 2 ]] || { err "--vnc-password needs a value"; exit 1; }
+                             VNC_PASSWORD="$2"; shift ;;
+            --vnc-password=*) VNC_PASSWORD="${1#*=}" ;;
+            *) err "Unknown option: $1 (see --help)"; exit 1 ;;
+        esac
+        shift
+    done
+}
+
+resolve_paths() {
+    BASEDIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+    # Paths given on the command line are relative to the current directory,
+    # the defaults are relative to the script directory.
+    if [[ "$CONFIG_SET" == "true" ]]; then INSTALLERSOURCE="$(realpath -m -- "$INSTALLERSOURCE")"
+    else INSTALLERSOURCE="$BASEDIR/$INSTALLERSOURCE"; fi
+    if [[ "$IMAGE_SET" == "true" ]]; then HSIMAGE="$(realpath -m -- "$HSIMAGE")"
+    else HSIMAGE="$BASEDIR/$HSIMAGE"; fi
+    ROOT_DISK="$(basename "$HSIMAGE" .qcow2).overlay.qcow2"
+    cd "$BASEDIR"
+}
+
+#############################################
+#              YAML HELPERS
+#############################################
+
+node_ids()      { yq '.nodes | keys | .[]' "$INSTALLERSOURCE"; }
+node_hostname() { yq ".nodes.\"$1\".hostname" "$INSTALLERSOURCE"; }
+node_ip()       { yq ".nodes.\"$1\".networks[].ips[0] // \"\"" "$INSTALLERSOURCE" | sed -n '1p' | cut -d/ -f1; }
+node_dir()      { echo "$BASEDIR/$1"; }
+
+#############################################
+#              CORE CHECKS
+#############################################
 
 check_kvm() {
     log "Checking KVM environment..."
     command -v virt-install >/dev/null 2>&1 || { err "virt-install not found"; exit 1; }
     grep -q '^kvm ' /proc/modules || { err "KVM module not loaded"; exit 1; }
 
-    if lscpu | grep -iq 'GenuineIntel'; then
+    local cpuinfo
+    cpuinfo=$(lscpu)
+    if grep -iq 'GenuineIntel' <<<"$cpuinfo"; then
         grep -q '^kvm_intel ' /proc/modules || { err "kvm_intel not loaded"; exit 1; }
-    elif lscpu | grep -iq 'AuthenticAMD'; then
-	grep -q '^kvm_amd ' /proc/modules || { err "kvm_amd not loaded"; exit 1; }
+    elif grep -iq 'AuthenticAMD' <<<"$cpuinfo"; then
+        grep -q '^kvm_amd ' /proc/modules || { err "kvm_amd not loaded"; exit 1; }
     fi
 
     ip link show "$LINUXBRIDGE" >/dev/null 2>&1 || { err "Bridge '$LINUXBRIDGE' not found"; exit 1; }
@@ -83,20 +200,23 @@ check_kvm() {
     if virsh net-info "$KVMBRIDGE" >/dev/null 2>&1; then
         log "Found Bridge: $KVMBRIDGE"
         virsh net-info "$KVMBRIDGE" | while IFS= read -r l; do log "$l"; done
+    elif [[ "$CHECK_ONLY" == "true" ]]; then
+        warn "KVM network '$KVMBRIDGE' does not exist yet (the deployment creates it)"
     else
         log "Creating KVM network '$KVMBRIDGE' linked to '$LINUXBRIDGE'..."
-        TMP_XML=$(mktemp)
-        cat >"$TMP_XML" <<EOF
+        local tmp_xml
+        tmp_xml=$(mktemp)
+        cat >"$tmp_xml" <<EOF
 <network>
   <name>$KVMBRIDGE</name>
   <forward mode='bridge'/>
   <bridge name='$LINUXBRIDGE'/>
 </network>
 EOF
-        log_cmd virsh net-define "$TMP_XML"
+        log_cmd virsh net-define "$tmp_xml"
         log_cmd virsh net-autostart "$KVMBRIDGE"
         log_cmd virsh net-start "$KVMBRIDGE"
-        rm -f "$TMP_XML"
+        rm -f "$tmp_xml"
     fi
     log "KVM environment check passed"
 }
@@ -108,15 +228,15 @@ check_stp_settings() {
         stp_status=$(nmcli -t -f bridge.stp connection show "$LINUXBRIDGE" 2>/dev/null | cut -d: -f2 || true)
         port_type=$(nmcli -t -f bridge.port-type connection show "$LINUXBRIDGE" 2>/dev/null | cut -d: -f2 || true)
     elif command -v netplan >/dev/null 2>&1; then
-        stp_status=$(grep -E "stp:" /etc/netplan/* 2>/dev/null | awk '{print $2}' | tr -d '"')
+        stp_status=$(grep -E "stp:" /etc/netplan/* 2>/dev/null | awk '{print $2}' | tr -d '"' || true)
         port_type="(netplan)"
     fi
     log "bridge.stp: ${stp_status:-unknown}, port-type: ${port_type:-unknown}"
 
     if [[ "$stp_status" =~ ^(yes|true)$ ]]; then
         warn "STP is enabled – may delay VM networking."
-        if [[ "${FORCE:-false}" == "true" ]]; then
-            log "Force mode active, continuing."
+        if [[ "$FORCE" == "true" || "$CHECK_ONLY" == "true" ]]; then
+            log "Continuing."
             return
         fi
         read -rp "[PROMPT] Continue anyway? (y/N): " ans
@@ -137,6 +257,60 @@ check_firewall() {
     firewall-cmd --list-all | while IFS= read -r l; do log "$l"; done
 }
 
+# Compares hostname/IP from the YAML with DNS (A and PTR). Information only, never aborts.
+check_dns() {
+    log "Checking DNS for the nodes in $(basename "$INSTALLERSOURCE") (information only)..."
+    if ! command -v dig >/dev/null 2>&1; then
+        warn "dig not found (package bind-utils / dnsutils) – DNS check skipped"
+        return 0
+    fi
+    local domain nid host ip fqdn a ptr findings=0 ok
+    domain=$(yq '.cluster.domainname // ""' "$INSTALLERSOURCE")
+    mapfile -t NODE_IDS < <(node_ids)
+    for nid in "${NODE_IDS[@]}"; do
+        host=$(node_hostname "$nid")
+        ip=$(node_ip "$nid")
+        fqdn="${host}${domain:+.$domain}"
+        if [[ -z "$ip" ]]; then
+            warn "  $fqdn: no static IP in the YAML – DNS check skipped"
+            continue
+        fi
+        a=$(dig +short +time=2 +tries=1 A "$fqdn" 2>/dev/null | grep -E '^[0-9]+(\.[0-9]+){3}$' | paste -sd, - || true)
+        ptr=$(dig +short +time=2 +tries=1 -x "$ip" 2>/dev/null | sed 's/\.$//' | paste -sd, - || true)
+        ok=true
+        if [[ -z "$a" ]]; then
+            warn "  $fqdn: no A record (YAML: $ip)"; ok=false
+        elif [[ ",$a," != *",$ip,"* ]]; then
+            warn "  $fqdn: A record is $a, YAML has $ip"; ok=false
+        fi
+        if [[ -z "$ptr" ]]; then
+            warn "  $ip: no PTR record (expected $fqdn)"; ok=false
+        elif [[ ",${ptr,,}," != *",${fqdn,,},"* ]]; then
+            warn "  $ip: PTR is $ptr, expected $fqdn"; ok=false
+        fi
+        if ! virsh dominfo "$host" >/dev/null 2>&1 && ping -c1 -W1 "$ip" >/dev/null 2>&1; then
+            warn "  $ip answers ping, but VM $host does not exist – address may be in use"; ok=false
+        fi
+        if [[ "$ok" == "true" ]]; then
+            log "  OK  $fqdn  A=$a  PTR=$ptr"
+        else
+            findings=$((findings + 1))
+        fi
+    done
+    local cip
+    while IFS= read -r cip; do
+        [[ -z "$cip" ]] && continue
+        cip=${cip%%/*}
+        ptr=$(dig +short +time=2 +tries=1 -x "$cip" 2>/dev/null | sed 's/\.$//' | paste -sd, - || true)
+        log "  cluster IP $cip  PTR=${ptr:-none}"
+    done < <(yq '.cluster.metadata.ips // [] | .[]' "$INSTALLERSOURCE")
+    if [[ $findings -gt 0 ]]; then
+        warn "DNS check: $findings node(s) with findings – continuing anyway"
+    else
+        log "DNS check passed"
+    fi
+}
+
 #############################################
 #             YQ / SNAP SUPPORT
 #############################################
@@ -148,12 +322,12 @@ check_install_yq() {
     fi
     log "Installing yq..."
     if command -v apt >/dev/null 2>&1; then
-        log_cmd sudo apt update -y
-        log_cmd sudo apt install -y yq
+        log_cmd apt update -y
+        log_cmd apt install -y yq
     elif command -v dnf >/dev/null 2>&1; then
-        log_cmd sudo dnf install -y yq
+        log_cmd dnf install -y yq
     elif command -v yum >/dev/null 2>&1; then
-        log_cmd sudo yum install -y yq
+        log_cmd yum install -y yq
     else
         err "No package manager found"
         exit 1
@@ -175,111 +349,235 @@ fix_yq_snap_access() {
 }
 
 #############################################
+#                 CLEANUP
+#############################################
+
+pool_path() { virsh pool-dumpxml "$1" 2>/dev/null | sed -n 's:.*<path>\(.*\)</path>.*:\1:p' | sed -n '1p'; }
+
+add_unique() {  # add_unique ARRAYNAME VALUE
+    local -n arr=$1
+    local v
+    for v in "${arr[@]}"; do [[ "$v" == "$2" ]] && return 0; done
+    arr+=("$2")
+}
+
+# $1 = config: only the nodes of the installer YAML
+#      all:    additionally every VM with a disk below BASEDIR, every node directory
+#              and every libvirt pool below BASEDIR (also orphaned ones)
+collect_cleanup_targets() {
+    local mode=$1 h d dir p path disk
+    CL_DOMS=(); CL_DIRS=(); CL_POOLS=()
+
+    if [[ -f "$INSTALLERSOURCE" ]]; then
+        mapfile -t NODE_IDS < <(node_ids)
+        for h in "${NODE_IDS[@]}"; do
+            h=$(node_hostname "$h")
+            [[ -z "$h" || "$h" == "null" ]] && continue
+            virsh dominfo "$h" >/dev/null 2>&1 && add_unique CL_DOMS "$h"
+            [[ -d "$(node_dir "$h")" ]] && add_unique CL_DIRS "$(node_dir "$h")"
+        done
+    fi
+
+    if [[ "$mode" == "all" ]]; then
+        while IFS= read -r d; do
+            [[ -z "$d" ]] && continue
+            while IFS= read -r disk; do
+                [[ "$disk" == "$BASEDIR"/* ]] && { add_unique CL_DOMS "$d"; break; }
+            done < <(virsh domblklist "$d" --details 2>/dev/null | awk '$2=="disk"{print $4}')
+        done < <(virsh list --all --name)
+
+        for dir in "$BASEDIR"/*/; do
+            dir=${dir%/}
+            [[ -d "$dir" ]] || continue
+            if [[ -e "$dir/installer.yaml" || -e "$dir/$CONFIG_DRIVE_IMAGE" || -e "$dir/data0.img" ]] \
+               || compgen -G "$dir/*.qcow2" >/dev/null; then
+                add_unique CL_DIRS "$dir"
+            fi
+        done
+    fi
+
+    while IFS= read -r p; do
+        [[ -z "$p" ]] && continue
+        path=$(pool_path "$p")
+        path=${path%/}
+        [[ -z "$path" ]] && continue
+        for dir in "${CL_DIRS[@]}"; do
+            [[ "$path" == "$dir" ]] && { add_unique CL_POOLS "$p"; continue 2; }
+        done
+        if [[ "$mode" == "all" && "$path" == "$BASEDIR"/* && ! -d "$path" ]]; then
+            add_unique CL_POOLS "$p"
+        fi
+    done < <(virsh pool-list --all --name)
+}
+
+# $1 = config|all; sets CLEANUP_DECLINED=true if the user declines.
+# Never call it as an if/|| condition: bash disables set -e there and errors would pass.
+run_cleanup() {
+    local mode=$1 d p dir f stale_mount=false
+    CLEANUP_DECLINED=false
+    collect_cleanup_targets "$mode"
+    mountpoint -q "$MOUNT_POINT" 2>/dev/null && stale_mount=true
+
+    if [[ ${#CL_DOMS[@]} -eq 0 && ${#CL_POOLS[@]} -eq 0 && ${#CL_DIRS[@]} -eq 0 && "$stale_mount" == "false" ]]; then
+        log "Nothing to clean up."
+        return 0
+    fi
+
+    log "The following will be removed:"
+    for d in "${CL_DOMS[@]}";  do log "  VM    $d ($(virsh domstate "$d" 2>/dev/null || echo unknown))"; done
+    for p in "${CL_POOLS[@]}"; do log "  pool  $p ($(pool_path "$p"))"; done
+    for dir in "${CL_DIRS[@]}"; do log "  dir   $dir ($(du -sh "$dir" 2>/dev/null | cut -f1))"; done
+    [[ "$stale_mount" == "true" ]] && log "  mount $MOUNT_POINT (left over)"
+    if [[ "$mode" == "all" ]]; then
+        for f in "$BASEDIR"/*.qcow2; do
+            [[ -f "$f" ]] && log "  keep  $(basename "$f") (base image)"
+        done
+    fi
+
+    local confirm
+    if [[ "$FORCE" == "true" ]]; then confirm="y"
+    else read -rp "[PROMPT] Remove all of this? (y/N): " confirm; fi
+    if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+        CLEANUP_DECLINED=true
+        return 0
+    fi
+
+    for d in "${CL_DOMS[@]}"; do
+        if [[ "$(virsh domstate "$d" 2>/dev/null)" == "running" ]]; then
+            log "Destroying $d..."
+            log_cmd virsh destroy "$d"
+        fi
+        # UEFI VMs have their own NVRAM file, which plain undefine refuses to leave behind
+        # (no "virsh | grep -q": with pipefail an early grep exit makes the test fail)
+        if [[ "$(virsh dumpxml "$d" 2>/dev/null)" == *"<nvram"* ]]; then
+            log_cmd virsh undefine "$d" --nvram
+        else
+            log_cmd virsh undefine "$d"
+        fi
+    done
+    for p in "${CL_POOLS[@]}"; do
+        # active pools must be stopped before they can be undefined
+        if [[ "$(virsh pool-info "$p" 2>/dev/null | awk '/^State:/{print $2}')" == "running" ]]; then
+            log_cmd virsh pool-destroy "$p"
+        fi
+        log_cmd virsh pool-undefine "$p"
+    done
+    for dir in "${CL_DIRS[@]}"; do
+        [[ "$dir" == "$BASEDIR"/?* ]] || { warn "Skipping unexpected path $dir"; continue; }
+        rm -rf -- "$dir" && log "Removed directory $dir"
+    done
+    if [[ "$stale_mount" == "true" ]]; then
+        umount "$MOUNT_POINT" && log "Unmounted $MOUNT_POINT"
+    fi
+    return 0
+}
+
+#############################################
 #                DEPLOYMENT
 #############################################
 
-cleanup_vms() {
-    FORCE=${1:-false}
-    mapfile -t NODE_IDS < <(yq '.nodes | keys | .[]' "$INSTALLERSOURCE")
-    declare -a TARGET_VMS=()
-    for nid in "${NODE_IDS[@]}"; do
-        HOSTNAME=$(yq ".nodes.\"$nid\".hostname" "$INSTALLERSOURCE")
-        [[ -n "$HOSTNAME" ]] && TARGET_VMS+=("$HOSTNAME")
-    done
-    [[ ${#TARGET_VMS[@]} -eq 0 ]] && { log "No VMs found."; return; }
-
-    log "Checking existing VMs..."
-    EXISTING=false
-    for vm in "${TARGET_VMS[@]}"; do
-        if virsh dominfo "$vm" >/dev/null 2>&1; then
-            log "  Found VM: $vm"
-            EXISTING=true
-        fi
-    done
-    [[ "$EXISTING" == false ]] && { log "No existing VMs."; return; }
-
-    if [[ "$FORCE" == "true" ]]; then CONFIRM="y"
-    else read -rp "[PROMPT] Destroy and undefine these VMs? (y/N): " CONFIRM; fi
-
-    if [[ "$CONFIRM" =~ ^[Yy]$ ]]; then
-        for vm in "${TARGET_VMS[@]}"; do
-            if virsh dominfo "$vm" >/dev/null 2>&1; then
-                STATE=$(virsh domstate "$vm" 2>/dev/null)
-                if [[ "$STATE" == "running" ]]; then
-                    log "Destroying $vm..."
-                    log_cmd virsh destroy "$vm"
-                fi
-                log_cmd virsh undefine "$vm"
-            fi
-            [[ -d "./$vm" ]] && rm -rf "./$vm" && log "Removed directory ./$vm"
-        done
-    else
-        err "Cleanup aborted."
-        exit 1
-    fi
-}
-
 deploy_configs() {
-    [[ -f "$INSTALLERSOURCE" ]] || { err "installer.yaml missing"; exit 1; }
-    mapfile -t NODE_IDS < <(yq '.nodes | keys | .[]' "$INSTALLERSOURCE")
+    mapfile -t NODE_IDS < <(node_ids)
     for nid in "${NODE_IDS[@]}"; do
-        HOSTNAME=$(yq ".nodes.\"$nid\".hostname" "$INSTALLERSOURCE")
-        mkdir -p "./$HOSTNAME"
-        cp "$INSTALLERSOURCE" "./$HOSTNAME/installer.yaml"
-        yq -i ".node_index = \"$nid\"" "./$HOSTNAME/installer.yaml"
-        log "Prepared ./$HOSTNAME/installer.yaml"
+        HOSTNAME=$(node_hostname "$nid")
+        mkdir -p "$(node_dir "$HOSTNAME")"
+        cp "$INSTALLERSOURCE" "$(node_dir "$HOSTNAME")/installer.yaml"
+        yq -i ".node_index = \"$nid\"" "$(node_dir "$HOSTNAME")/installer.yaml"
+        log "Prepared $(node_dir "$HOSTNAME")/installer.yaml"
     done
 }
 
-copy_hsimage() {
-    [[ -f "$HSIMAGE" ]] || { err "HS image missing"; exit 1; }
-    mapfile -t NODE_IDS < <(yq '.nodes | keys | .[]' "$INSTALLERSOURCE")
+# Each node gets a qcow2 overlay on the (unchanged, read-only used) base image.
+create_root_disks() {
+    local fmt overlay
+    fmt=$(qemu-img info "$HSIMAGE" | awk -F': ' '/^file format/{print $2; exit}')
+    [[ "$fmt" == "qcow2" ]] || { err "$HSIMAGE is '$fmt', expected qcow2"; exit 1; }
+    mapfile -t NODE_IDS < <(node_ids)
     for nid in "${NODE_IDS[@]}"; do
-        HOSTNAME=$(yq ".nodes.\"$nid\".hostname" "$INSTALLERSOURCE")
-        cp "$HSIMAGE" "./$HOSTNAME/"
-        log "Copied HS image to ./$HOSTNAME/"
+        HOSTNAME=$(node_hostname "$nid")
+        overlay="$(node_dir "$HOSTNAME")/$ROOT_DISK"
+        rm -f -- "$overlay"
+        log_cmd qemu-img create -f qcow2 -F qcow2 -b "$HSIMAGE" "$overlay"
+        log "Created $overlay (backing file $(basename "$HSIMAGE"))"
     done
 }
 
 deploy_config_drive() {
-    [[ $EUID -eq 0 ]] || { err "Must run as root"; exit 1; }
-    mapfile -t NODE_IDS < <(yq '.nodes | keys | .[]' "$INSTALLERSOURCE")
+    if mountpoint -q "$MOUNT_POINT" 2>/dev/null; then
+        warn "$MOUNT_POINT is still mounted from an earlier run – unmounting"
+        umount "$MOUNT_POINT"
+    fi
+    mapfile -t NODE_IDS < <(node_ids)
     for nid in "${NODE_IDS[@]}"; do
-        HOSTNAME=$(yq ".nodes.\"$nid\".hostname" "$INSTALLERSOURCE")
-        DIR="./$HOSTNAME"
+        HOSTNAME=$(node_hostname "$nid")
+        DIR="$(node_dir "$HOSTNAME")"
         IMAGE_PATH="$DIR/$CONFIG_DRIVE_IMAGE"
+        rm -f -- "$IMAGE_PATH"
         truncate -s 16M "$IMAGE_PATH"
         chmod 644 "$IMAGE_PATH"
         log_cmd mkfs.vfat -F 32 "$IMAGE_PATH"
         mkdir -p "$MOUNT_POINT"
         mount -o loop "$IMAGE_PATH" "$MOUNT_POINT"
+        CD_MOUNTED=true
         mkdir -p "$MOUNT_POINT/etc"
         touch "$MOUNT_POINT/COPY_TO_HAMMERSPACE"
         cp "$DIR/installer.yaml" "$MOUNT_POINT/etc/"
-        umount "$MOUNT_POINT"
+        release_config_drive
         log "Created config drive for $HOSTNAME"
     done
 }
 
+vnc_graphics() {
+    local pw="$VNC_PASSWORD"
+    [[ -z "$pw" ]] && pw=$(yq '.cluster.password // ""' "$INSTALLERSOURCE")
+    if [[ -z "$pw" || "$pw" == "none" ]]; then
+        echo "vnc,listen=$VM_VNC_LISTEN"
+        return
+    fi
+    pw=${pw:0:8}
+    if [[ "$pw" == *,* ]]; then
+        warn "VNC password contains a comma (not supported by virt-install) – VNC without password"
+        echo "vnc,listen=$VM_VNC_LISTEN"
+        return
+    fi
+    echo "vnc,listen=$VM_VNC_LISTEN,password=$pw"
+}
+
 deploy_vms() {
-    mapfile -t NODE_IDS < <(yq '.nodes | keys | .[]' "$INSTALLERSOURCE")
+    local graphics
+    graphics=$(vnc_graphics)
+    if [[ "$graphics" == *password=* ]]; then
+        log "VNC password: first 8 characters of $([[ -n "$VNC_PASSWORD" ]] && echo "--vnc-password" || echo "cluster.password")"
+    else
+        warn "VNC without password"
+    fi
+    local -a boot_args=()
+    if [[ "$BOOT_MODE" == "uefi" ]]; then
+        boot_args=(--boot "$VM_BOOT_UEFI")
+        log "Firmware: UEFI (OVMF, Secure Boot off)"
+        warn "UEFI is experimental: with 5.3.1-1242 the installer fails (NIC not named eth0), see --help"
+    else
+        log "Firmware: BIOS"
+    fi
+    mapfile -t NODE_IDS < <(node_ids)
     for nid in "${NODE_IDS[@]}"; do
-        HOSTNAME=$(yq ".nodes.\"$nid\".hostname" "$INSTALLERSOURCE")
-	HA_MODE=$(yq -r ".nodes[\"$nid\"].ha_mode" "$INSTALLERSOURCE" 2>/dev/null || echo "null")
+        HOSTNAME=$(node_hostname "$nid")
+        DIR="$(node_dir "$HOSTNAME")"
+        HA_MODE=$(yq -r ".nodes[\"$nid\"].ha_mode" "$INSTALLERSOURCE" 2>/dev/null || echo "null")
 
-	if [[ "$HA_MODE" != "null" ]]; then
-    		# ha_mode existiert und ist kein null -> ANVIL
-    		VM_VCPUS=$ANVIL_VM_VCPUS
-    		VM_MEMORY=$ANVIL_VM_MEMORY
-    		VM_DISK_DATA_SIZE=$ANVIL_VM_DISK_DATA_SIZE
-	else
-    		# ha_mode fehlt oder ist explizit null -> DSX
-    		VM_VCPUS=$DSX_VM_VCPUS
-    		VM_MEMORY=$DSX_VM_MEMORY
-    		VM_DISK_DATA_SIZE=$DSX_VM_DISK_DATA_SIZE
-	fi
+        if [[ "$HA_MODE" != "null" ]]; then
+            # ha_mode present and not null -> Anvil
+            VM_VCPUS=$ANVIL_VM_VCPUS
+            VM_MEMORY=$ANVIL_VM_MEMORY
+            VM_DISK_DATA_SIZE=$ANVIL_VM_DISK_DATA_SIZE
+        else
+            # ha_mode missing or null -> DSX
+            VM_VCPUS=$DSX_VM_VCPUS
+            VM_MEMORY=$DSX_VM_MEMORY
+            VM_DISK_DATA_SIZE=$DSX_VM_DISK_DATA_SIZE
+        fi
 
-        DATA_DISK="./$HOSTNAME/data0.img"
+        DATA_DISK="$DIR/data0.img"
         [[ -f "$DATA_DISK" ]] || log_cmd qemu-img create -f raw "$DATA_DISK" "${VM_DISK_DATA_SIZE}G"
         log "Deploying $HOSTNAME..."
         log_cmd virt-install \
@@ -289,11 +587,12 @@ deploy_vms() {
             --cpu host-model,+topoext \
             --os-variant "$VM_OS_VARIANT" \
             $VM_IMPORT \
-            --disk path="./$HOSTNAME/$(basename "$HSIMAGE")",format=qcow2,bus=virtio \
-            --disk path="./$HOSTNAME/$CONFIG_DRIVE_IMAGE",format=raw,bus=virtio\
+            "${boot_args[@]}" \
+            --disk path="$DIR/$ROOT_DISK",format=qcow2,bus=virtio \
+            --disk path="$DIR/$CONFIG_DRIVE_IMAGE",format=raw,bus=virtio \
             --disk path="$DATA_DISK",format=raw,bus=virtio \
             --network network="$KVMBRIDGE",model=virtio \
-            --graphics "$VM_GRAPHICS" \
+            --graphics "$graphics" \
             --console "$VM_CONSOLE" \
             --video "$VM_VIDEO" \
             --noautoconsole
@@ -302,12 +601,111 @@ deploy_vms() {
 
 show_vnc_ports() {
     log "Active VNC sessions:"
+    local vm disp num
     mapfile -t RUNNING_VMS < <(virsh list --name | grep -v '^$' || true)
     for vm in "${RUNNING_VMS[@]}"; do
-        DISPLAY=$(virsh vncdisplay "$vm" 2>/dev/null | tr -d '\r\n ')
-        NUM=${DISPLAY#:}
-        PORT=$((5900 + NUM))
-        log "  $vm -> VNC port: $PORT (display $DISPLAY)"
+        disp=$(virsh vncdisplay "$vm" 2>/dev/null | tr -d '\r\n ' || true)
+        [[ -z "$disp" ]] && continue
+        num=${disp##*:}
+        log "  $vm -> VNC port: $((5900 + num)) (display $disp)"
+    done
+}
+
+#############################################
+#                  VERIFY
+#############################################
+
+# Sets MGMT_IP / MGMT_KIND: cluster VIP (first cluster.metadata.ips) or, without one,
+# the IP of the first Anvil. Not as $(...): the globals would stay in the subshell.
+management_ip() {
+    local ip="" nid ha
+    ip=$(yq '.cluster.metadata.ips // [] | .[0] // ""' "$INSTALLERSOURCE" | cut -d/ -f1)
+    if [[ -n "$ip" ]]; then
+        MGMT_KIND="cluster VIP"
+    else
+        MGMT_KIND="Anvil IP"
+        mapfile -t NODE_IDS < <(node_ids)
+        for nid in "${NODE_IDS[@]}"; do
+            ha=$(yq -r ".nodes[\"$nid\"].ha_mode" "$INSTALLERSOURCE" 2>/dev/null || echo "null")
+            if [[ "$ha" != "null" ]]; then
+                ip=$(node_ip "$nid")
+                break
+            fi
+        done
+    fi
+    MGMT_IP="$ip"
+}
+
+# One login attempt. Return: 0 = up, 1 = not (yet) up, 2 = up but login denied.
+# Sets VERIFY_STATE. The password goes to curl via stdin, never on the command line.
+check_cluster_once() {
+    local ip=$1 pw out code args
+    pw=$(yq '.cluster.password // ""' "$INSTALLERSOURCE")
+    out=$(mktemp)
+    code=$(printf '%s' "$pw" | curl -sk --max-time 10 -o "$out" -w '%{http_code}' -X POST \
+        --data-urlencode "username=$VERIFY_USER" --data-urlencode "password@-" \
+        "https://$ip:$VERIFY_PORT/mgmt/v1.2/rest/login" 2>/dev/null || true)
+    args=$(grep -o '"args":\[[^]]*\]' "$out" 2>/dev/null || true)
+    rm -f "$out"
+    case "$code" in
+        200|204)
+            VERIFY_STATE="up (login ok)"; return 0 ;;
+        400)
+            if [[ "$args" == *"EULA not accepted"* ]]; then
+                VERIFY_STATE="up (password ok, EULA not accepted yet – accept it in the web UI)"; return 0
+            elif [[ "$args" == *"Access denied"* ]]; then
+                VERIFY_STATE="API up, but '$VERIFY_USER' with cluster.password from the YAML was denied"; return 2
+            fi
+            VERIFY_STATE="API answers 400 ${args:-without details}"; return 1 ;;
+        000|"")
+            VERIFY_STATE="not reachable yet"; return 1 ;;
+        *)
+            VERIFY_STATE="API answers HTTP $code ${args}"; return 1 ;;
+    esac
+}
+
+node_reachability() {
+    local nid host ip
+    mapfile -t NODE_IDS < <(node_ids)
+    for nid in "${NODE_IDS[@]}"; do
+        host=$(node_hostname "$nid")
+        ip=$(node_ip "$nid")
+        [[ -z "$ip" ]] && continue
+        if ping -c1 -W1 "$ip" >/dev/null 2>&1; then
+            log "  node $host ($ip): reachable"
+        else
+            warn "  node $host ($ip): no ping answer"
+        fi
+    done
+}
+
+# $1 = true: retry until VERIFY_TIMEOUT. Returns 0 if Hammerspace is up.
+verify_cluster() {
+    local wait=$1 ip rc deadline
+    management_ip
+    ip="$MGMT_IP"
+    if [[ -z "$ip" ]]; then
+        warn "No cluster VIP or Anvil IP in $(basename "$INSTALLERSOURCE") – verify skipped"
+        return 1
+    fi
+    log "Verifying Hammerspace on $ip ($MGMT_KIND)..."
+    deadline=$(( $(date +%s) + VERIFY_TIMEOUT ))
+    while true; do
+        rc=0
+        check_cluster_once "$ip" || rc=$?
+        if [[ $rc -eq 0 ]]; then
+            log "Hammerspace is $VERIFY_STATE"
+            log "  Web UI / API: https://$ip:$VERIFY_PORT   (user: $VERIFY_USER)"
+            node_reachability
+            return 0
+        fi
+        if [[ $rc -eq 2 || "$wait" != "true" || $(date +%s) -ge $deadline ]]; then
+            err "Hammerspace on $ip: $VERIFY_STATE"
+            [[ $rc -eq 1 && "$wait" == "true" ]] && err "Gave up after $((VERIFY_TIMEOUT / 60)) min"
+            return 1
+        fi
+        log "  $(date +%H:%M:%S) $VERIFY_STATE – next check in ${VERIFY_INTERVAL}s"
+        sleep "$VERIFY_INTERVAL"
     done
 }
 
@@ -316,39 +714,76 @@ show_vnc_ports() {
 #############################################
 
 main() {
-    [[ "${1:-}" == "--help" ]] && show_help
-    FORCE=false
-    CLEANUP_ONLY=false
-
-    case "${1:-}" in
-      --force) FORCE=true ;;
-      --cleanup) CLEANUP_ONLY=true ;;
-    esac
+    parse_args "$@"
+    resolve_paths
+    [[ $EUID -eq 0 ]] || { err "Must run as root"; exit 1; }
+    log "deploy.sh $SCRIPT_VERSION"
+    log "config: $INSTALLERSOURCE"
+    log "image:  $HSIMAGE"
+    log "boot:   $BOOT_MODE"
 
     check_install_yq
     fix_yq_snap_access
 
     if [[ "$CLEANUP_ONLY" == "true" ]]; then
-        cleanup_vms "$FORCE"
-        log "Cleanup completed (no deployment executed)."
+        run_cleanup all
+        if [[ "$CLEANUP_DECLINED" == "true" ]]; then
+            log "Cleanup aborted, nothing removed."
+        else
+            log "Cleanup completed (no deployment executed)."
+        fi
         exit 0
     fi
 
-    local start_time=$(date +%s)
+    [[ -f "$INSTALLERSOURCE" ]] || { err "Installer YAML missing: $INSTALLERSOURCE"; exit 1; }
+
+    if [[ "$VERIFY_ONLY" == "true" ]]; then
+        local vrc=0
+        verify_cluster "$WAIT" || vrc=$?
+        exit "$vrc"
+    fi
+
+    [[ -f "$HSIMAGE" ]] || { err "HS image missing: $HSIMAGE"; exit 1; }
+
+    local start_time
+    start_time=$(date +%s)
     check_kvm
     check_stp_settings
     check_firewall
-    cleanup_vms "$FORCE"
+    check_dns
+    if [[ "$CHECK_ONLY" == "true" ]]; then
+        log "Checks completed (--check, no deployment executed)."
+        exit 0
+    fi
+
+    run_cleanup config
+    [[ "$CLEANUP_DECLINED" == "true" ]] && { err "Cleanup aborted."; exit 1; }
     deploy_configs
-    copy_hsimage
+    create_root_disks
     deploy_config_drive
     deploy_vms
     virsh list --all | while IFS= read -r l; do log "$l"; done
     show_vnc_ports
     local duration=$(( $(date +%s) - start_time ))
     log "Total deployment time: ${duration}s ($(printf "%dm %ds" $((duration/60)) $((duration%60))))"
+
+    local vrc=0
+    if [[ "$WAIT" == "true" ]]; then
+        verify_cluster true || vrc=$?
+        duration=$(( $(date +%s) - start_time ))
+        log "Total time incl. installation: $(printf "%dm %ds" $((duration/60)) $((duration%60)))"
+    else
+        log "The installation inside the VMs takes several minutes. Check it later with:"
+        if [[ "$CONFIG_SET" == "true" ]]; then
+            log "  $0 --verify --config $INSTALLERSOURCE"
+        else
+            log "  $0 --verify"
+        fi
+        management_ip
+        [[ -n "$MGMT_IP" ]] && log "  Web UI / API afterwards: https://$MGMT_IP:$VERIFY_PORT ($MGMT_KIND)"
+    fi
+    exit "$vrc"
 }
 
 main "$@"
 exit 0
-
