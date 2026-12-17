@@ -10,7 +10,7 @@ set -Eeuo pipefail
 #  and Claude (Anthropic)                   #
 #############################################
 
-SCRIPT_VERSION="2026-12-17.5"
+SCRIPT_VERSION="2026-12-17.6"
 
 #############################################
 #                 CONFIG
@@ -41,10 +41,13 @@ VM_VIDEO="virtio"
 
 # Firmware: bios (default) or uefi (--uefi). UEFI runs without Secure Boot:
 # the Hammerspace kernel is not signed with a key the firmware knows.
-# Tested 2026-12-17 with 5.3.1-1242: UEFI boots, but EFI/rocky/grubenv in the image lacks
-# "net.ifnames=0 biosdevname=0 console=ttyS0,115200n8" (present in /boot/grub2/grubenv),
-# so the NIC is not eth0 and the installer fails. Use BIOS.
+# Hammerspace 5.3.1-1242: EFI/rocky/grubenv in the image lacks the options below (present
+# in /boot/grub2/grubenv for BIOS), so the NIC is not eth0 and the installer fails.
+# With --uefi the script adds them to the grubenv in each node's overlay (base image untouched).
+# No-op once an image already has net.ifnames=0 there. UEFI_GRUBENV_FIX=false turns it off.
 BOOT_MODE="bios"
+UEFI_GRUBENV_FIX=true
+UEFI_GRUBENV_OPTS="net.ifnames=0 biosdevname=0 console=ttyS0,115200n8"
 VM_BOOT_UEFI="uefi,firmware.feature0.name=secure-boot,firmware.feature0.enabled=no"
 
 # VNC password: empty = cluster.password from the installer YAML, "none" = no password.
@@ -87,6 +90,7 @@ release_config_drive() {
 on_exit() {
     local rc=$?
     release_config_drive
+    [[ -n "${GRUBENV_TMP:-}" && -d "$GRUBENV_TMP" ]] && rm -rf -- "$GRUBENV_TMP"
     exit "$rc"
 }
 
@@ -107,9 +111,9 @@ Options:
   --config FILE         Installer YAML (default: $INSTALLERSOURCE next to the script)
   --image FILE          Hammerspace qcow2 base image (default: $HSIMAGE next to the script)
   --vnc-password PW     VNC password (default: cluster.password from the YAML, 'none' = no password)
-  --uefi                Experimental: boot the VMs with UEFI firmware (OVMF, without Secure Boot).
-                        Fails with 5.3.1-1242: the image's EFI grubenv lacks net.ifnames=0, the NIC
-                        is not named eth0 and the installer stops ("Device eth0 ... does not exist").
+  --uefi                Boot the VMs with UEFI firmware (OVMF, without Secure Boot).
+                        Adds net.ifnames=0 biosdevname=0 console=ttyS0 to the EFI grubenv in each
+                        overlay if the image lacks it (5.3.1-1242), otherwise the NIC is not eth0.
   --force               Skip all interactive prompts (non-interactive mode)
   --check               Only run the checks (KVM, STP, firewall, DNS) and exit
   --verify              Only check whether the deployed Hammerspace is up (API login) and exit
@@ -499,7 +503,87 @@ create_root_disks() {
         rm -f -- "$overlay"
         log_cmd qemu-img create -f qcow2 -F qcow2 -b "$HSIMAGE" "$overlay"
         log "Created $overlay (backing file $(basename "$HSIMAGE"))"
+        if [[ "$BOOT_MODE" == "uefi" && "$UEFI_GRUBENV_FIX" == "true" ]]; then
+            fix_uefi_grubenv "$overlay"
+        fi
     done
+}
+
+# Workaround for images whose EFI grubenv lacks UEFI_GRUBENV_OPTS (see CONFIG).
+# Reads the EFI partition through the overlay, replaces EFI/rocky/grubenv with mtools and
+# writes only the changed 4 KiB blocks back into the overlay (qemu-io). Base image untouched.
+fix_uefi_grubenv() {
+    local overlay=$1 node vsize start size part="" psize opts newopts env o blk n=0 check
+    node=$(basename "$(dirname "$overlay")")
+    local tool
+    for tool in mcopy qemu-io sfdisk cmp; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            err "$tool is missing (UEFI grubenv fix needs mtools, qemu-img, util-linux, diffutils)."
+            err "Install it (e.g. dnf install mtools / apt install mtools) or set UEFI_GRUBENV_FIX=false."
+            exit 1
+        fi
+    done
+    GRUBENV_TMP=$(mktemp -d /dev/shm/hs-grubenv.XXXXXX)
+    local t=$GRUBENV_TMP
+    # GPT: first MiB of the disk in a sparse file of the virtual size
+    vsize=$(qemu-img info --output=json "$overlay" | yq -p json '.["virtual-size"]')
+    truncate -s "$vsize" "$t/disk.raw"
+    qemu-img dd -f qcow2 -O raw bs=1M count=1 if="$overlay" of="$t/head.raw" >/dev/null
+    dd if="$t/head.raw" of="$t/disk.raw" conv=notrunc status=none
+    # small partitions (< 2 GiB): the one with EFI/rocky/grubenv
+    # (qemu-img dd: count includes skip)
+    while read -r start size; do
+        qemu-img dd -f qcow2 -O raw bs=512 skip="$start" count=$((start + size)) \
+            if="$overlay" of="$t/part.raw" >/dev/null
+        if mcopy -n -i "$t/part.raw" ::EFI/rocky/grubenv "$t/grubenv" 2>/dev/null; then
+            part=$start; psize=$size; break
+        fi
+    done < <(sfdisk -d "$t/disk.raw" 2>/dev/null \
+             | sed -n 's/.*start= *\([0-9]*\), *size= *\([0-9]*\).*/\1 \2/p' \
+             | awk '$2 < 4194304')
+    rm -f "$t/disk.raw" "$t/head.raw"
+    if [[ -z "$part" ]]; then
+        warn "  $node: no EFI/rocky/grubenv in the image – UEFI grubenv fix skipped"
+        rm -rf -- "$t"; return 0
+    fi
+    opts=$(sed -n 's/^kernelopts=//p' "$t/grubenv")
+    if [[ " $opts " == *" net.ifnames=0 "* ]]; then
+        log "  $node: EFI grubenv already has net.ifnames=0 – no fix needed"
+        rm -rf -- "$t"; return 0
+    fi
+    newopts="${opts% } $UEFI_GRUBENV_OPTS"
+    # grubenv = 1024-byte block: header, variables, padding with '#'
+    env=$(grep -v -e '^#' -e '^kernelopts=' "$t/grubenv" || true)
+    {
+        echo "# GRUB Environment Block"
+        [[ -n "$env" ]] && printf '%s\n' "$env"
+        echo "kernelopts=$newopts"
+    } > "$t/grubenv.new"
+    size=$(stat -c %s "$t/grubenv.new")
+    if (( size > 1024 )); then
+        err "  $node: patched grubenv would be $size bytes (> 1024) – not patched"
+        rm -rf -- "$t"; return 1
+    fi
+    head -c $((1024 - size)) /dev/zero | tr '\0' '#' >> "$t/grubenv.new"
+    cp "$t/part.raw" "$t/part.new"
+    mcopy -o -n -i "$t/part.new" "$t/grubenv.new" ::EFI/rocky/grubenv
+    while read -r blk; do
+        dd if="$t/part.new" of="$t/blk" bs=4096 skip="$blk" count=1 status=none
+        o=$(( part * 512 + blk * 4096 ))
+        qemu-io -f qcow2 -c "write -s $t/blk $o 4096" "$overlay" >/dev/null
+        n=$((n + 1))
+    done < <({ cmp -l "$t/part.raw" "$t/part.new" || true; } | awk '{print int(($1 - 1) / 4096)}' | uniq)
+    # read back through the overlay (no "| grep -q": SIGPIPE with pipefail)
+    qemu-img dd -f qcow2 -O raw bs=512 skip="$part" count=$((part + psize)) \
+        if="$overlay" of="$t/check.raw" >/dev/null
+    check=$(mcopy -n -i "$t/check.raw" ::EFI/rocky/grubenv - 2>/dev/null || true)
+    rm -rf -- "$t"
+    if [[ "$check" == *"kernelopts=$newopts"* ]]; then
+        log "  $node: EFI grubenv patched (+ $UEFI_GRUBENV_OPTS, $n block(s) in the overlay)"
+    else
+        err "  $node: EFI grubenv patch could not be verified"
+        return 1
+    fi
 }
 
 deploy_config_drive() {
@@ -555,7 +639,6 @@ deploy_vms() {
     if [[ "$BOOT_MODE" == "uefi" ]]; then
         boot_args=(--boot "$VM_BOOT_UEFI")
         log "Firmware: UEFI (OVMF, Secure Boot off)"
-        warn "UEFI is experimental: with 5.3.1-1242 the installer fails (NIC not named eth0), see --help"
     else
         log "Firmware: BIOS"
     fi

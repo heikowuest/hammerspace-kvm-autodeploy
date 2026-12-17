@@ -8,7 +8,8 @@ Requirements:
 - installer.yaml: definition of the Hammerspace cluster, which sets up the Hammerspace appliance after the VM was started
 - Hammerspace qcow2 image (this version tested with 5.3.1-1242 on Rocky Linux 10.3; 5.1 and 5.2 ran with
   the previous version of the script)
-- KVM host with virt-install, a Linux bridge (default br0), yq (mikefarah v4), qemu-img, dosfstools, curl; dig (bind-utils) for the DNS check
+- KVM host with virt-install, a Linux bridge (default br0), yq (mikefarah v4), qemu-img, dosfstools, curl,
+  mtools (for --uefi); dig (bind-utils) for the DNS check
 - run as root
 
 Key Features:
@@ -26,7 +27,7 @@ Command Line Options
 --config FILE      Installer YAML (default: installer.yaml next to the script)
 --image FILE       Hammerspace qcow2 base image (default: HSIMAGE in deploy.sh, next to the script)
 --vnc-password PW  VNC password (default: cluster.password from the YAML, 'none' = no password)
---uefi             Experimental: UEFI firmware (OVMF, Secure Boot off) instead of BIOS, see Notes
+--uefi             UEFI firmware (OVMF, Secure Boot off) instead of BIOS, see Notes
 --force            Skips all interactive prompts and runs in non-interactive mode
 --check            Only runs the checks (KVM, STP, firewall, DNS), no deployment
 --verify           Only checks whether the deployed Hammerspace is up and prints its URL
@@ -75,9 +76,13 @@ The password is passed to curl via stdin, not on the command line.
 Notes
 - Keep the base image unchanged and in place as long as a VM deployed from it exists: the node disks are
   overlays and read from it.
-- UEFI (--uefi) is experimental. With 5.3.1-1242 the VM boots via UEFI, but EFI/rocky/grubenv in the image
-  lacks "net.ifnames=0 biosdevname=0 console=ttyS0,115200n8" (present in /boot/grub2/grubenv for BIOS).
-  The NIC is then not named eth0 and the installer stops with "Device eth0 in pd-first-boot.cfg does not exist".
-  Use BIOS (default).
+- UEFI (--uefi) and the 5.3.1-1242 image: EFI/rocky/grubenv in the image lacks
+  "net.ifnames=0 biosdevname=0 console=ttyS0,115200n8" (present in /boot/grub2/grubenv for BIOS).
+  Without it the NIC is not named eth0 and the installer stops with
+  "Device eth0 in pd-first-boot.cfg does not exist".
+  With --uefi the script therefore adds these options to the grubenv inside each node's overlay
+  (mtools + qemu-img/qemu-io, a few KB; the base image is not changed). If the image already has
+  net.ifnames=0 there, nothing is changed, so the workaround switches itself off once the image is fixed.
+  Set UEFI_GRUBENV_FIX=false in deploy.sh to disable it.
 - VNC only uses the first 8 characters of a password.
 - virt-install creates a libvirt storage pool per node directory; --cleanup removes these as well.
