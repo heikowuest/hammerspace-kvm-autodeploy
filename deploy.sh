@@ -10,14 +10,14 @@ set -Eeuo pipefail
 #  and Claude (Anthropic)                   #
 #############################################
 
-SCRIPT_VERSION="2026-12-17.5"
+SCRIPT_VERSION="2026-12-18.5"
 
 #############################################
 #                 CONFIG
 #############################################
 
 # Defaults, relative to the script directory. Override with --config / --image.
-INSTALLERSOURCE="installer.yaml"
+INSTALLERSOURCE=""        # --config FILE (required), e.g. examples/installer-standalone.yaml
 HSIMAGE="hammerspace-5.3.1-1242.qcow2"
 CONFIG_DRIVE_IMAGE="config-drive.img"
 MOUNT_POINT="/mnt/configdrive"
@@ -41,10 +41,13 @@ VM_VIDEO="virtio"
 
 # Firmware: bios (default) or uefi (--uefi). UEFI runs without Secure Boot:
 # the Hammerspace kernel is not signed with a key the firmware knows.
-# Tested 2026-12-17 with 5.3.1-1242: UEFI boots, but EFI/rocky/grubenv in the image lacks
-# "net.ifnames=0 biosdevname=0 console=ttyS0,115200n8" (present in /boot/grub2/grubenv),
-# so the NIC is not eth0 and the installer fails. Use BIOS.
+# Hammerspace 5.3.1-1242: EFI/rocky/grubenv in the image lacks the options below (present
+# in /boot/grub2/grubenv for BIOS), so the NIC is not eth0 and the installer fails.
+# With --uefi the script adds them to the grubenv in each node's overlay (base image untouched).
+# No-op once an image already has net.ifnames=0 there. UEFI_GRUBENV_FIX=false turns it off.
 BOOT_MODE="bios"
+UEFI_GRUBENV_FIX=true
+UEFI_GRUBENV_OPTS="net.ifnames=0 biosdevname=0 console=ttyS0,115200n8"
 VM_BOOT_UEFI="uefi,firmware.feature0.name=secure-boot,firmware.feature0.enabled=no"
 
 # VNC password: empty = cluster.password from the installer YAML, "none" = no password.
@@ -75,6 +78,7 @@ log_cmd() {
 }
 
 CD_MOUNTED=false
+NODES_ALL_ONLINE=false
 
 release_config_drive() {
     if [[ "$CD_MOUNTED" == "true" ]]; then
@@ -87,6 +91,7 @@ release_config_drive() {
 on_exit() {
     local rc=$?
     release_config_drive
+    [[ -n "${GRUBENV_TMP:-}" && -d "$GRUBENV_TMP" ]] && rm -rf -- "$GRUBENV_TMP"
     exit "$rc"
 }
 
@@ -101,20 +106,24 @@ show_help() {
     cat <<EOF
 deploy.sh $SCRIPT_VERSION
 
-Usage: ./deploy.sh [OPTIONS]     (run as root)
+Usage: ./deploy.sh --config FILE [OPTIONS]     (run as root)
 
 Options:
-  --config FILE         Installer YAML (default: $INSTALLERSOURCE next to the script)
+  --config FILE         Installer YAML (required, except for --cleanup and --help);
+                        copied to every node as installer.yaml on its config drive
   --image FILE          Hammerspace qcow2 base image (default: $HSIMAGE next to the script)
   --vnc-password PW     VNC password (default: cluster.password from the YAML, 'none' = no password)
-  --uefi                Experimental: boot the VMs with UEFI firmware (OVMF, without Secure Boot).
-                        Fails with 5.3.1-1242: the image's EFI grubenv lacks net.ifnames=0, the NIC
-                        is not named eth0 and the installer stops ("Device eth0 ... does not exist").
+  --uefi                Boot the VMs with UEFI firmware (OVMF, without Secure Boot).
+                        Adds net.ifnames=0 biosdevname=0 console=ttyS0 to the EFI grubenv in each
+                        overlay if the image lacks it (5.3.1-1242), otherwise the NIC is not eth0.
   --force               Skip all interactive prompts (non-interactive mode)
   --check               Only run the checks (KVM, STP, firewall, DNS) and exit
   --verify              Only check whether the deployed Hammerspace is up (API login) and exit
   --wait                Wait up to $((VERIFY_TIMEOUT / 60)) min until Hammerspace is up: after a deployment,
-                        or together with --verify
+                        or together with --verify. When Hammerspace is up, --verify and --wait
+                        detach and delete the config drives of all finished nodes (live, no reboot)
+  --remove-config-drives Only detach and delete the config drives of finished nodes, no login
+                        (Anvil: API answers, Secondary: cluster VIP answers, DSX: NFS); --wait: wait
   --cleanup             Remove all Hammerspace VMs, node directories and libvirt pools
                         below the script directory (shows everything and asks first)
   --help                Show this help message and exit
@@ -131,6 +140,7 @@ parse_args() {
     CHECK_ONLY=false
     VERIFY_ONLY=false
     WAIT=false
+    REMOVE_CD_ONLY=false
     CONFIG_SET=false
     IMAGE_SET=false
     while [[ $# -gt 0 ]]; do
@@ -142,6 +152,7 @@ parse_args() {
             --uefi)          BOOT_MODE="uefi" ;;
             --verify)        VERIFY_ONLY=true ;;
             --wait)          WAIT=true ;;
+            --remove-config-drives) REMOVE_CD_ONLY=true ;;
             --config)        [[ $# -ge 2 ]] || { err "--config needs a file"; exit 1; }
                              INSTALLERSOURCE="$2"; CONFIG_SET=true; shift ;;
             --config=*)      INSTALLERSOURCE="${1#*=}"; CONFIG_SET=true ;;
@@ -161,8 +172,7 @@ resolve_paths() {
     BASEDIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
     # Paths given on the command line are relative to the current directory,
     # the defaults are relative to the script directory.
-    if [[ "$CONFIG_SET" == "true" ]]; then INSTALLERSOURCE="$(realpath -m -- "$INSTALLERSOURCE")"
-    else INSTALLERSOURCE="$BASEDIR/$INSTALLERSOURCE"; fi
+    [[ "$CONFIG_SET" == "true" ]] && INSTALLERSOURCE="$(realpath -m -- "$INSTALLERSOURCE")"
     if [[ "$IMAGE_SET" == "true" ]]; then HSIMAGE="$(realpath -m -- "$HSIMAGE")"
     else HSIMAGE="$BASEDIR/$HSIMAGE"; fi
     ROOT_DISK="$(basename "$HSIMAGE" .qcow2).overlay.qcow2"
@@ -337,7 +347,7 @@ check_install_yq() {
 fix_yq_snap_access() {
     local yq_path
     yq_path=$(readlink -f "$(command -v yq)" 2>/dev/null || true)
-    if [[ "$yq_path" == *"/snap/"* ]]; then
+    if [[ "$yq_path" == *"/snap/"*  && -n "$INSTALLERSOURCE" ]]; then
         warn "Snap-based yq detected – limited access outside /mnt and /media."
         local SNAP_LINK_DIR="/var/snap/yq-access"
         mkdir -p "$SNAP_LINK_DIR"
@@ -483,6 +493,7 @@ deploy_configs() {
         mkdir -p "$(node_dir "$HOSTNAME")"
         cp "$INSTALLERSOURCE" "$(node_dir "$HOSTNAME")/installer.yaml"
         yq -i ".node_index = \"$nid\"" "$(node_dir "$HOSTNAME")/installer.yaml"
+        chmod 600 "$(node_dir "$HOSTNAME")/installer.yaml"   # contains cluster.password
         log "Prepared $(node_dir "$HOSTNAME")/installer.yaml"
     done
 }
@@ -499,7 +510,87 @@ create_root_disks() {
         rm -f -- "$overlay"
         log_cmd qemu-img create -f qcow2 -F qcow2 -b "$HSIMAGE" "$overlay"
         log "Created $overlay (backing file $(basename "$HSIMAGE"))"
+        if [[ "$BOOT_MODE" == "uefi" && "$UEFI_GRUBENV_FIX" == "true" ]]; then
+            fix_uefi_grubenv "$overlay"
+        fi
     done
+}
+
+# Workaround for images whose EFI grubenv lacks UEFI_GRUBENV_OPTS (see CONFIG).
+# Reads the EFI partition through the overlay, replaces EFI/rocky/grubenv with mtools and
+# writes only the changed 4 KiB blocks back into the overlay (qemu-io). Base image untouched.
+fix_uefi_grubenv() {
+    local overlay=$1 node vsize start size part="" psize opts newopts env o blk n=0 check
+    node=$(basename "$(dirname "$overlay")")
+    local tool
+    for tool in mcopy qemu-io sfdisk cmp; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            err "$tool is missing (UEFI grubenv fix needs mtools, qemu-img, util-linux, diffutils)."
+            err "Install it (e.g. dnf install mtools / apt install mtools) or set UEFI_GRUBENV_FIX=false."
+            exit 1
+        fi
+    done
+    GRUBENV_TMP=$(mktemp -d /dev/shm/hs-grubenv.XXXXXX)
+    local t=$GRUBENV_TMP
+    # GPT: first MiB of the disk in a sparse file of the virtual size
+    vsize=$(qemu-img info --output=json "$overlay" | yq -p json '.["virtual-size"]')
+    truncate -s "$vsize" "$t/disk.raw"
+    qemu-img dd -f qcow2 -O raw bs=1M count=1 if="$overlay" of="$t/head.raw" >/dev/null
+    dd if="$t/head.raw" of="$t/disk.raw" conv=notrunc status=none
+    # small partitions (< 2 GiB): the one with EFI/rocky/grubenv
+    # (qemu-img dd: count includes skip)
+    while read -r start size; do
+        qemu-img dd -f qcow2 -O raw bs=512 skip="$start" count=$((start + size)) \
+            if="$overlay" of="$t/part.raw" >/dev/null
+        if mcopy -n -i "$t/part.raw" ::EFI/rocky/grubenv "$t/grubenv" 2>/dev/null; then
+            part=$start; psize=$size; break
+        fi
+    done < <(sfdisk -d "$t/disk.raw" 2>/dev/null \
+             | sed -n 's/.*start= *\([0-9]*\), *size= *\([0-9]*\).*/\1 \2/p' \
+             | awk '$2 < 4194304')
+    rm -f "$t/disk.raw" "$t/head.raw"
+    if [[ -z "$part" ]]; then
+        warn "  $node: no EFI/rocky/grubenv in the image – UEFI grubenv fix skipped"
+        rm -rf -- "$t"; return 0
+    fi
+    opts=$(sed -n 's/^kernelopts=//p' "$t/grubenv")
+    if [[ " $opts " == *" net.ifnames=0 "* ]]; then
+        log "  $node: EFI grubenv already has net.ifnames=0 – no fix needed"
+        rm -rf -- "$t"; return 0
+    fi
+    newopts="${opts% } $UEFI_GRUBENV_OPTS"
+    # grubenv = 1024-byte block: header, variables, padding with '#'
+    env=$(grep -v -e '^#' -e '^kernelopts=' "$t/grubenv" || true)
+    {
+        echo "# GRUB Environment Block"
+        [[ -n "$env" ]] && printf '%s\n' "$env"
+        echo "kernelopts=$newopts"
+    } > "$t/grubenv.new"
+    size=$(stat -c %s "$t/grubenv.new")
+    if (( size > 1024 )); then
+        err "  $node: patched grubenv would be $size bytes (> 1024) – not patched"
+        rm -rf -- "$t"; return 1
+    fi
+    head -c $((1024 - size)) /dev/zero | tr '\0' '#' >> "$t/grubenv.new"
+    cp "$t/part.raw" "$t/part.new"
+    mcopy -o -n -i "$t/part.new" "$t/grubenv.new" ::EFI/rocky/grubenv
+    while read -r blk; do
+        dd if="$t/part.new" of="$t/blk" bs=4096 skip="$blk" count=1 status=none
+        o=$(( part * 512 + blk * 4096 ))
+        qemu-io -f qcow2 -c "write -s $t/blk $o 4096" "$overlay" >/dev/null
+        n=$((n + 1))
+    done < <({ cmp -l "$t/part.raw" "$t/part.new" || true; } | awk '{print int(($1 - 1) / 4096)}' | uniq)
+    # read back through the overlay (no "| grep -q": SIGPIPE with pipefail)
+    qemu-img dd -f qcow2 -O raw bs=512 skip="$part" count=$((part + psize)) \
+        if="$overlay" of="$t/check.raw" >/dev/null
+    check=$(mcopy -n -i "$t/check.raw" ::EFI/rocky/grubenv - 2>/dev/null || true)
+    rm -rf -- "$t"
+    if [[ "$check" == *"kernelopts=$newopts"* ]]; then
+        log "  $node: EFI grubenv patched (+ $UEFI_GRUBENV_OPTS, $n block(s) in the overlay)"
+    else
+        err "  $node: EFI grubenv patch could not be verified"
+        return 1
+    fi
 }
 
 deploy_config_drive() {
@@ -555,7 +646,6 @@ deploy_vms() {
     if [[ "$BOOT_MODE" == "uefi" ]]; then
         boot_args=(--boot "$VM_BOOT_UEFI")
         log "Firmware: UEFI (OVMF, Secure Boot off)"
-        warn "UEFI is experimental: with 5.3.1-1242 the installer fails (NIC not named eth0), see --help"
     else
         log "Firmware: BIOS"
     fi
@@ -679,7 +769,56 @@ node_reachability() {
     done
 }
 
-# $1 = true: retry until VERIFY_TIMEOUT. Returns 0 if Hammerspace is up.
+# GET /nodes with HTTP basic auth (works before the EULA is accepted) and compare it with
+# the nodes in the YAML. Credentials go to curl in a 0600 config file, not on the command line.
+# Sets NODES_TABLE / NODES_STATE / NODES_TOTAL.
+# Return: 0 = all nodes ONLINE, 1 = node missing or not ONLINE, 2 = node list not available.
+cluster_nodes_check() {
+    local ip=$1 pw cfg resp code body list nid host line name type mode state missing=0
+    pw=$(yq '.cluster.password // ""' "$INSTALLERSOURCE")
+    cfg=$(umask 077; mktemp)
+    esc() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+    printf 'user = "%s:%s"\n' "$(esc "$VERIFY_USER")" "$(esc "$pw")" > "$cfg"
+    resp=$(curl -sk --max-time 20 -K "$cfg" -w '\n%{http_code}' \
+        "https://$ip:$VERIFY_PORT/mgmt/v1.2/rest/nodes" 2>/dev/null || true)
+    rm -f -- "$cfg"
+    code=${resp##*$'\n'}
+    body=${resp%$'\n'*}
+    NODES_TABLE=""; NODES_TOTAL=0
+    if [[ "$code" != "200" ]]; then
+        NODES_STATE="GET /nodes: HTTP ${code:-000}"; return 2
+    fi
+    # name|type|mode|state|ip per cluster node
+    list=$(printf '%s' "$body" | yq -p json '.[] | (.name // "") + "|" + (.productNodeType // "")
+        + "|" + (.nodeMode // "") + "|" + (.nodeState // "") + "|" + (.swVersion.version // "")' \
+        2>/dev/null) || { NODES_STATE="GET /nodes: unexpected answer"; return 2; }
+    mapfile -t NODE_IDS < <(node_ids)
+    for nid in "${NODE_IDS[@]}"; do
+        host=$(node_hostname "$nid")
+        NODES_TOTAL=$((NODES_TOTAL + 1))
+        line=$(printf '%s\n' "$list" | awk -F'|' -v h="$host" '$1 == h || index($1, h ".") == 1' | head -1)
+        if [[ -z "$line" ]]; then
+            NODES_TABLE+=$(printf '%-14s %-7s %-10s %-10s %-14s %s' "$host" "-" "-" "-" "-" "NOT IN CLUSTER")$'\n'
+            missing=$((missing + 1)); continue
+        fi
+        IFS='|' read -r name type mode state ver <<< "$line"
+        if [[ "$mode" == "ONLINE" ]]; then
+            NODES_TABLE+=$(printf '%-14s %-7s %-10s %-10s %-14s %s' "$host" "$type" "$mode" "$state" "${ver:--}" "ok")$'\n'
+        else
+            NODES_TABLE+=$(printf '%-14s %-7s %-10s %-10s %-14s %s' "$host" "$type" "${mode:--}" "${state:--}" "${ver:--}" "NOT ONLINE")$'\n'
+            missing=$((missing + 1))
+        fi
+    done
+    NODES_TABLE=${NODES_TABLE%$'\n'}
+    if [[ $missing -gt 0 ]]; then
+        NODES_STATE="$missing of $NODES_TOTAL node(s) not in the cluster or not ONLINE"; return 1
+    fi
+    NODES_STATE="all $NODES_TOTAL node(s) ONLINE"
+    NODES_ALL_ONLINE=true   # remove_config_drives: no per-node port check needed
+    return 0
+}
+
+# $1 = true: retry until VERIFY_TIMEOUT. Returns 0 if Hammerspace is up and all nodes are ONLINE.
 verify_cluster() {
     local wait=$1 ip rc deadline
     management_ip
@@ -690,14 +829,37 @@ verify_cluster() {
     fi
     log "Verifying Hammerspace on $ip ($MGMT_KIND)..."
     deadline=$(( $(date +%s) + VERIFY_TIMEOUT ))
+    local nrc
     while true; do
         rc=0
         check_cluster_once "$ip" || rc=$?
         if [[ $rc -eq 0 ]]; then
+            nrc=0
+            cluster_nodes_check "$ip" || nrc=$?
+            if [[ $nrc -eq 1 && "$wait" == "true" && $(date +%s) -lt $deadline ]]; then
+                log "  $(date +%H:%M:%S) API up, $NODES_STATE – next check in ${VERIFY_INTERVAL}s"
+                sleep "$VERIFY_INTERVAL"
+                continue
+            fi
             log "Hammerspace is $VERIFY_STATE"
             log "  Web UI / API: https://$ip:$VERIFY_PORT   (user: $VERIFY_USER)"
-            node_reachability
-            return 0
+            if [[ $nrc -eq 2 ]]; then
+                warn "Node list not available ($NODES_STATE) – only ping checked"
+                node_reachability
+                return 0
+            fi
+            log "Cluster nodes (GET /nodes):"
+            local l
+            while IFS= read -r l; do
+                if [[ "$l" == *"  ok"* ]]; then log "  $l"; else warn "  $l"; fi
+            done <<< "$NODES_TABLE"
+            if [[ $nrc -eq 0 ]]; then
+                log "All $NODES_TOTAL node(s) from $(basename "$INSTALLERSOURCE") are in the cluster and ONLINE"
+                return 0
+            fi
+            err "Cluster incomplete: $NODES_STATE"
+            [[ "$wait" == "true" ]] && err "Gave up after $((VERIFY_TIMEOUT / 60)) min"
+            return 1
         fi
         if [[ $rc -eq 2 || "$wait" != "true" || $(date +%s) -ge $deadline ]]; then
             err "Hammerspace on $ip: $VERIFY_STATE"
@@ -709,6 +871,81 @@ verify_cluster() {
     done
 }
 
+api_answers() {  # any HTTP answer from the management API on $1
+    local code
+    code=$(curl -sk --max-time 5 -o /dev/null -w '%{http_code}' \
+        "https://$1:$VERIFY_PORT/mgmt/v1.2/rest/cntl" 2>/dev/null || true)
+    [[ -n "$code" && "$code" != "000" ]]
+}
+
+port_open() { timeout 3 bash -c "</dev/tcp/$1/$2" 2>/dev/null; }
+
+# Installation finished on a node? Without login:
+#  - Standalone / Primary Anvil: answers on the API port
+#  - Secondary Anvil (passive, own IP only has SSH, which is open early in the installer):
+#    cluster VIP answers = HA pair formed (measured: Secondary was ONLINE then; --verify checks exactly)
+#  - DSX: serves NFS (2049) once its volumes are exported
+node_installed() {
+    local nid=$1 ip ha vip
+    ip=$(node_ip "$nid")
+    [[ -z "$ip" ]] && return 1
+    ha=$(yq -r ".nodes[\"$nid\"].ha_mode" "$INSTALLERSOURCE" 2>/dev/null || echo "null")
+    case "$ha" in
+        null)      port_open "$ip" 2049 ;;
+        Secondary)
+            vip=$(yq '.cluster.metadata.ips // [] | .[0] // ""' "$INSTALLERSOURCE" | cut -d/ -f1)
+            [[ -n "$vip" ]] && api_answers "$vip" ;;
+        *)         api_answers "$ip" ;;
+    esac
+}
+
+# The config drive (installer.yaml incl. cluster.password) is only needed for the first
+# installation. Detach it from each node whose installation is finished (live, no reboot)
+# and delete the image. $1 = true: wait for unfinished nodes until VERIFY_TIMEOUT.
+remove_config_drives() {
+    local wait=$1 nid host vm img target state deadline pending
+    deadline=$(( $(date +%s) + VERIFY_TIMEOUT ))
+    mapfile -t NODE_IDS < <(node_ids)
+    while true; do
+        pending=0
+        for nid in "${NODE_IDS[@]}"; do
+            host=$(node_hostname "$nid")
+            vm="$host"
+            img="$(node_dir "$host")/$CONFIG_DRIVE_IMAGE"
+            virsh dominfo "$vm" >/dev/null 2>&1 || continue
+            target=$(virsh domblklist "$vm" | awk -v p="$img" '$2 == p {print $1}')
+            if [[ -z "$target" ]]; then
+                [[ -e "$img" ]] && rm -f -- "$img"
+                continue
+            fi
+            if [[ "$NODES_ALL_ONLINE" != "true" ]] && ! node_installed "$nid"; then
+                pending=$((pending + 1))
+                [[ "$wait" == "true" ]] || log "  $host: installation not finished yet – config drive kept"
+                continue
+            fi
+            state=$(virsh domstate "$vm" 2>/dev/null || true)
+            if [[ "$state" == "running" ]]; then
+                virsh detach-disk "$vm" "$target" --persistent --live >/dev/null
+            else
+                virsh detach-disk "$vm" "$target" --config >/dev/null
+            fi
+            rm -f -- "$img"
+            log "  $host: config drive ($target) detached and deleted"
+        done
+        [[ $pending -eq 0 ]] && return 0
+        if [[ "$wait" != "true" ]]; then
+            log "Run '$0 --remove-config-drives' again once all nodes are installed."
+            return 0
+        fi
+        if [[ $(date +%s) -ge $deadline ]]; then
+            warn "$pending node(s) not finished after $((VERIFY_TIMEOUT / 60)) min – config drives kept"
+            return 1
+        fi
+        log "  $(date +%H:%M:%S) $pending node(s) still installing – next check in ${VERIFY_INTERVAL}s"
+        sleep "$VERIFY_INTERVAL"
+    done
+}
+
 #############################################
 #                   MAIN
 #############################################
@@ -716,9 +953,15 @@ verify_cluster() {
 main() {
     parse_args "$@"
     resolve_paths
+    if [[ "$CONFIG_SET" != "true" && "$CLEANUP_ONLY" != "true" ]]; then
+        err "--config FILE is required, e.g.:"
+        err "  $0 --config $BASEDIR/examples/installer-standalone.yaml"
+        err "  $0 --config $BASEDIR/examples/installer-cluster.yaml"
+        exit 1
+    fi
     [[ $EUID -eq 0 ]] || { err "Must run as root"; exit 1; }
     log "deploy.sh $SCRIPT_VERSION"
-    log "config: $INSTALLERSOURCE"
+    log "config: ${INSTALLERSOURCE:-(none)}"
     log "image:  $HSIMAGE"
     log "boot:   $BOOT_MODE"
 
@@ -737,9 +980,16 @@ main() {
 
     [[ -f "$INSTALLERSOURCE" ]] || { err "Installer YAML missing: $INSTALLERSOURCE"; exit 1; }
 
+    if [[ "$REMOVE_CD_ONLY" == "true" ]]; then
+        local rrc=0
+        remove_config_drives "$WAIT" || rrc=$?
+        exit "$rrc"
+    fi
+
     if [[ "$VERIFY_ONLY" == "true" ]]; then
         local vrc=0
         verify_cluster "$WAIT" || vrc=$?
+        [[ $vrc -eq 0 ]] && { remove_config_drives "$WAIT" || vrc=$?; }
         exit "$vrc"
     fi
 
@@ -770,15 +1020,12 @@ main() {
     local vrc=0
     if [[ "$WAIT" == "true" ]]; then
         verify_cluster true || vrc=$?
+        [[ $vrc -eq 0 ]] && { remove_config_drives true || vrc=$?; }
         duration=$(( $(date +%s) - start_time ))
         log "Total time incl. installation: $(printf "%dm %ds" $((duration/60)) $((duration%60)))"
     else
         log "The installation inside the VMs takes several minutes. Check it later with:"
-        if [[ "$CONFIG_SET" == "true" ]]; then
-            log "  $0 --verify --config $INSTALLERSOURCE"
-        else
-            log "  $0 --verify"
-        fi
+        log "  $0 --verify --config $INSTALLERSOURCE"
         management_ip
         [[ -n "$MGMT_IP" ]] && log "  Web UI / API afterwards: https://$MGMT_IP:$VERIFY_PORT ($MGMT_KIND)"
     fi

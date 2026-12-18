@@ -1,0 +1,91 @@
+---
+cluster:
+  dns_servers:
+    - 10.49.101.3,10.49.101.4
+  domainname: hammerspace.com
+  gateway:
+    ipv4_default: 10.49.101.254
+  ntp_servers:
+    - 10.49.101.17
+  password: TopSecret1! # There needs to be at least one non alphanumeric character
+  metadata:
+    ips:
+      - 10.49.101.30/24 # Cluster VIP (management + data), moves between the two Anvils
+
+node_index: "0" # Set per node by deploy.sh
+nodes:
+  "0":
+    features:
+      - metadata # Metadata will tell the node that it's an Anvil
+    ha_mode: Primary # First node of the HA pair
+    hostname: hs-anvil1
+    networks:
+      eth0:
+        cluster_ips:
+          - 10.49.101.30
+        dhcp: false
+        ips:
+          - 10.49.101.31/24
+        roles:
+          - data
+          - ha
+          - mgmt
+        mtu: 1500
+    recover: false
+    storage:
+      options:
+        - raid0
+  "1":
+    features:
+      - metadata
+    ha_mode: Secondary # Second node of the HA pair
+    hostname: hs-anvil2
+    networks:
+      eth0:
+        cluster_ips:
+          - 10.49.101.30
+        dhcp: false
+        ips:
+          - 10.49.101.32/24
+        roles:
+          - data
+          - ha
+          - mgmt
+        mtu: 1500
+    recover: false
+    storage:
+      options:
+        - raid0
+  "2":
+    features:
+      - storage # A DSX node: storage and portal
+      - portal
+    hostname: hs-dsx1
+    networks:
+      eth0:
+        cluster_ips:
+          - 10.49.101.30 # The DSX joins the cluster via the VIP
+        dhcp: false
+        ips:
+          - 10.49.101.33/24
+        roles:
+          - data
+          - mgmt
+        mtu: 1500
+  "3":
+    features:
+      - storage
+      - portal
+    hostname: hs-dsx2
+    networks:
+      eth0:
+        cluster_ips:
+          - 10.49.101.30
+        dhcp: false
+        ips:
+          - 10.49.101.34/24
+        roles:
+          - data
+          - mgmt
+        mtu: 1500
+version: "1"

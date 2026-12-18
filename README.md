@@ -5,10 +5,14 @@ This script automates the deployment of a Hammerspace cluster (standalone Anvil 
 It validates the environment, prepares per-node data, launches all VMs and can wait until the cluster is up.
 
 Requirements:
-- installer.yaml: definition of the Hammerspace cluster, which sets up the Hammerspace appliance after the VM was started
+- An installer YAML (passed with --config): definition of the Hammerspace cluster. deploy.sh copies it to every
+  node as installer.yaml on a small config drive; the appliance sets itself up from it on first boot.
+  Templates: examples/installer-standalone.yaml (Anvil + DSX) and examples/installer-cluster.yaml
+  (HA Anvil pair with VIP + 2 DSX). Copy one, set your IPs, hostnames and password.
 - Hammerspace qcow2 image (this version tested with 5.3.1-1242 on Rocky Linux 10.3; 5.1 and 5.2 ran with
   the previous version of the script)
-- KVM host with virt-install, a Linux bridge (default br0), yq (mikefarah v4), qemu-img, dosfstools, curl; dig (bind-utils) for the DNS check
+- KVM host with virt-install, a Linux bridge (default br0), yq (mikefarah v4), qemu-img, dosfstools, curl,
+  mtools (for --uefi); dig (bind-utils) for the DNS check
 - run as root
 
 Key Features:
@@ -19,27 +23,29 @@ Key Features:
 - VNC protected with a password (default: cluster.password from the YAML, first 8 characters)
 - Verify that the cluster is up via the management API, optionally waiting for the installation
 - Cleanup of VMs, node directories, libvirt storage pools and UEFI NVRAM, with a preview and a prompt
+- Removes the config drive (contains the cluster password) from every node once its installation is finished
 - Snap-based yq auto-detection and fix for Ubuntu
 - Interactive or fully automatic (--force) modes
 
 Command Line Options
---config FILE      Installer YAML (default: installer.yaml next to the script)
+--config FILE      Installer YAML (required, except for --cleanup and --help)
 --image FILE       Hammerspace qcow2 base image (default: HSIMAGE in deploy.sh, next to the script)
 --vnc-password PW  VNC password (default: cluster.password from the YAML, 'none' = no password)
---uefi             Experimental: UEFI firmware (OVMF, Secure Boot off) instead of BIOS, see Notes
+--uefi             UEFI firmware (OVMF, Secure Boot off) instead of BIOS, see Notes
 --force            Skips all interactive prompts and runs in non-interactive mode
 --check            Only runs the checks (KVM, STP, firewall, DNS), no deployment
 --verify           Only checks whether the deployed Hammerspace is up and prints its URL
 --wait             Waits up to 45 minutes until Hammerspace is up (after a deployment, or with --verify)
+--remove-config-drives  Only detaches and deletes the config drives of finished nodes (no login)
 --cleanup          Removes all Hammerspace VMs, node directories and libvirt pools below the script
                    directory. Shows everything first and asks; base images are kept
 --help             Displays usage instructions and exits
 
 Examples
-./deploy.sh                                       deploy installer.yaml with the default image
-./deploy.sh --config installer-cluster.yaml --wait   deploy and wait until the cluster is up
-./deploy.sh --verify                              is the cluster up? prints https://<IP>:8443
-./deploy.sh --cleanup                             show and remove everything deployed
+./deploy.sh --config my-standalone.yaml                 deploy with the default image
+./deploy.sh --config my-cluster.yaml --wait             deploy and wait until all nodes are ONLINE
+./deploy.sh --config my-cluster.yaml --verify           is the cluster up? prints https://<IP>:8443
+./deploy.sh --cleanup                                   show and remove everything deployed (no --config needed)
 
 Deployment Workflow
 
@@ -65,19 +71,34 @@ Deployment Workflow
 - Displays the VM list and VNC ports. With --wait it waits until the management API answers.
 
 Verify
---verify logs in to https://<IP>:8443/mgmt/v1.2/rest/login as admin with cluster.password from the YAML.
+--verify logs in to https://<IP>:8443/mgmt/v1.2/rest/login as admin with cluster.password from the YAML,
+then reads GET /nodes (HTTP basic auth, works before the EULA is accepted) and checks that every node of the
+YAML is in the cluster and ONLINE (with type and software version). Exit code 0 only if all nodes are ONLINE.
 <IP> is the cluster VIP (cluster.metadata.ips) or, without one, the IP of the Anvil.
 - "EULA not accepted" or a successful login: the cluster is up and the password works.
   Accept the EULA once in the web UI.
 - "Access denied.": the API is up, but the password from the YAML was not accepted.
-The password is passed to curl via stdin, not on the command line.
+The password is passed to curl via stdin or a temporary 0600 file, never on the command line.
+
+Config drives
+Each node gets a small config drive with its installer.yaml (incl. cluster.password). It is only needed for
+the first installation. --verify and --wait detach the drives once GET /nodes reports every node ONLINE
+(live, no reboot) and delete them. --remove-config-drives does only this, without logging in;
+then "finished" is detected per node from open ports: a Standalone or Primary Anvil answers on port 8443,
+a Secondary Anvil (passive; SSH on its own IP opens early in the installer, so it is no signal) when the cluster VIP answers,
+a DSX when it serves NFS (port 2049). Nodes that are not finished keep their drive; run the command again later.
+The per-node installer.yaml copies are created with mode 600.
 
 Notes
 - Keep the base image unchanged and in place as long as a VM deployed from it exists: the node disks are
   overlays and read from it.
-- UEFI (--uefi) is experimental. With 5.3.1-1242 the VM boots via UEFI, but EFI/rocky/grubenv in the image
-  lacks "net.ifnames=0 biosdevname=0 console=ttyS0,115200n8" (present in /boot/grub2/grubenv for BIOS).
-  The NIC is then not named eth0 and the installer stops with "Device eth0 in pd-first-boot.cfg does not exist".
-  Use BIOS (default).
+- UEFI (--uefi) and the 5.3.1-1242 image: EFI/rocky/grubenv in the image lacks
+  "net.ifnames=0 biosdevname=0 console=ttyS0,115200n8" (present in /boot/grub2/grubenv for BIOS).
+  Without it the NIC is not named eth0 and the installer stops with
+  "Device eth0 in pd-first-boot.cfg does not exist".
+  With --uefi the script therefore adds these options to the grubenv inside each node's overlay
+  (mtools + qemu-img/qemu-io, a few KB; the base image is not changed). If the image already has
+  net.ifnames=0 there, nothing is changed, so the workaround switches itself off once the image is fixed.
+  Set UEFI_GRUBENV_FIX=false in deploy.sh to disable it.
 - VNC only uses the first 8 characters of a password.
 - virt-install creates a libvirt storage pool per node directory; --cleanup removes these as well.
