@@ -10,7 +10,7 @@ set -Eeuo pipefail
 #  and Claude (Anthropic)                   #
 #############################################
 
-SCRIPT_VERSION="2026-12-18.6"
+SCRIPT_VERSION="2026-12-18.7"
 
 #############################################
 #                 CONFIG
@@ -22,8 +22,20 @@ HSIMAGE="hammerspace-5.3.1-1242.qcow2"
 CONFIG_DRIVE_IMAGE="config-drive.img"
 MOUNT_POINT="/mnt/configdrive"
 
+# Platform: libvirt (virt-install/virsh) or proxmox (qm/pvesm). Default: proxmox if qm exists.
+PLATFORM=""               # --platform libvirt|proxmox
+
 KVMBRIDGE="bridge"
 LINUXBRIDGE="br0"
+
+# Proxmox VE: the base image is imported once into a template VM, every node is a linked
+# clone of it (ZFS/LVM-thin/qcow2 snapshot). Config drive and installer.yaml stay in the
+# node directory next to the script; root and data disk live on PVE_STORAGE.
+PVE_STORAGE="local-zfs"
+PVE_BRIDGE="vmbr0"
+PVE_TEMPLATE_VMID=9000    # first VMID tried for the template
+PVE_VMID_START=9101       # first VMID tried for the nodes
+PVE_TAG="hs-autodeploy"   # set on every VM this script creates (--cleanup without --config)
 
 ANVIL_VM_VCPUS=8
 ANVIL_VM_MEMORY=16384
@@ -77,6 +89,12 @@ log_cmd() {
     done
 }
 
+# Proxmox commands: no "transferred x of y" progress lines, each repeated line (e.g. kvm CPUID
+# warnings, one per vCPU) only once. Failures still count (pipefail).
+pve_cmd() {
+    "$@" 2>&1 | awk '!/^transferred / && NF && !seen[$0]++ {print "[INFO] " $0; fflush()}'
+}
+
 CD_MOUNTED=false
 NODES_ALL_ONLINE=false
 
@@ -112,7 +130,9 @@ Options:
   --config FILE         Installer YAML (required, except for --cleanup and --help);
                         copied to every node as installer.yaml on its config drive
   --image FILE          Hammerspace qcow2 base image (default: $HSIMAGE next to the script)
-  --vnc-password PW     VNC password (default: cluster.password from the YAML, 'none' = no password)
+  --platform P          libvirt or proxmox (default: proxmox if 'qm' exists, else libvirt)
+  --vnc-password PW     VNC password (default: cluster.password from the YAML, 'none' = no password;
+                        libvirt only, on Proxmox use the console in the web UI)
   --uefi                Boot the VMs with UEFI firmware (OVMF, without Secure Boot).
                         Adds net.ifnames=0 biosdevname=0 console=ttyS0 to the EFI grubenv in each
                         overlay if the image lacks it (5.3.1-1242), otherwise the NIC is not eth0.
@@ -129,8 +149,11 @@ Options:
                         YAML; without: everything deployed below the script directory
   --help                Show this help message and exit
 
-The node disks are qcow2 overlays on the base image: keep the base image unchanged
+libvirt: the node disks are qcow2 overlays on the base image: keep the base image unchanged
 and in place as long as a VM deployed from it exists.
+Proxmox: the base image is imported once into a template VM (hs-tmpl-<image>, VMID from
+$PVE_TEMPLATE_VMID) on $PVE_STORAGE; nodes are linked clones (VMIDs from $PVE_VMID_START) on $PVE_BRIDGE.
+--cleanup keeps the template; remove it with 'qm destroy <VMID>' once no clone is left.
 EOF
     exit 0
 }
@@ -160,6 +183,9 @@ parse_args() {
             --image)         [[ $# -ge 2 ]] || { err "--image needs a file"; exit 1; }
                              HSIMAGE="$2"; IMAGE_SET=true; shift ;;
             --image=*)       HSIMAGE="${1#*=}"; IMAGE_SET=true ;;
+            --platform)      [[ $# -ge 2 ]] || { err "--platform needs libvirt or proxmox"; exit 1; }
+                             PLATFORM="$2"; shift ;;
+            --platform=*)    PLATFORM="${1#*=}" ;;
             --vnc-password)  [[ $# -ge 2 ]] || { err "--vnc-password needs a value"; exit 1; }
                              VNC_PASSWORD="$2"; shift ;;
             --vnc-password=*) VNC_PASSWORD="${1#*=}" ;;
@@ -180,6 +206,18 @@ resolve_paths() {
     cd "$BASEDIR"
 }
 
+select_platform() {
+    if [[ -z "$PLATFORM" ]]; then
+        if command -v qm >/dev/null 2>&1; then PLATFORM=proxmox; else PLATFORM=libvirt; fi
+    fi
+    case "$PLATFORM" in
+        libvirt|proxmox) ;;
+        *) err "Unknown platform '$PLATFORM' (libvirt or proxmox)"; exit 1 ;;
+    esac
+}
+
+is_pve() { [[ "$PLATFORM" == "proxmox" ]]; }
+
 #############################################
 #              YAML HELPERS
 #############################################
@@ -189,11 +227,38 @@ node_hostname() { yq ".nodes.\"$1\".hostname" "$INSTALLERSOURCE"; }
 node_ip()       { yq ".nodes.\"$1\".networks[].ips[0] // \"\"" "$INSTALLERSOURCE" | sed -n '1p' | cut -d/ -f1; }
 node_dir()      { echo "$BASEDIR/$1"; }
 
+# VMID of the Proxmox VM named $1 (empty if none)
+pve_vmid() { qm list 2>/dev/null | awk -v n="$1" 'NR > 1 && $2 == n {print $1; exit}'; }
+
+vm_exists() {
+    if is_pve; then [[ -n "$(pve_vmid "$1")" ]]
+    else virsh dominfo "$1" >/dev/null 2>&1; fi
+}
+
 #############################################
 #              CORE CHECKS
 #############################################
 
+check_pve() {
+    log "Checking Proxmox VE environment..."
+    local tool
+    for tool in qm pvesm pvesh qemu-img mkfs.vfat; do
+        command -v "$tool" >/dev/null 2>&1 || { err "$tool not found"; exit 1; }
+    done
+    log "$(pveversion 2>/dev/null || echo "pveversion unknown")"
+    [[ -e /dev/kvm ]] || { err "/dev/kvm missing – enable (nested) hardware virtualization"; exit 1; }
+    ip link show "$PVE_BRIDGE" >/dev/null 2>&1 || { err "Bridge '$PVE_BRIDGE' not found (PVE_BRIDGE)"; exit 1; }
+    local st
+    st=$(pvesm status --storage "$PVE_STORAGE" 2>/dev/null | awk 'NR == 2 {print $2, $3, int($6 / 1048576) " GiB free"}')
+    [[ -n "$st" ]] || { err "Storage '$PVE_STORAGE' not found (PVE_STORAGE, see pvesm status)"; exit 1; }
+    [[ "$st" == *" active "* ]] || { err "Storage '$PVE_STORAGE' not active: $st"; exit 1; }
+    log "Storage $PVE_STORAGE: $st"
+    log "Bridge: $PVE_BRIDGE"
+    log "Proxmox environment check passed"
+}
+
 check_kvm() {
+    if is_pve; then check_pve; return; fi
     log "Checking KVM environment..."
     command -v virt-install >/dev/null 2>&1 || { err "virt-install not found"; exit 1; }
     grep -q '^kvm ' /proc/modules || { err "KVM module not loaded"; exit 1; }
@@ -233,9 +298,15 @@ EOF
 }
 
 check_stp_settings() {
-    log "Checking STP settings on '$LINUXBRIDGE'..."
+    local bridge=$LINUXBRIDGE
+    is_pve && bridge=$PVE_BRIDGE
+    log "Checking STP settings on '$bridge'..."
     local stp_status="unknown" port_type="unknown"
-    if command -v nmcli >/dev/null 2>&1; then
+    if is_pve && [[ -f /etc/network/interfaces ]]; then
+        stp_status=$(awk -v b="$bridge" '$1 == "iface" {f = ($2 == b)} f && $1 == "bridge-stp" {print $2}' \
+            /etc/network/interfaces)
+        port_type="(ifupdown)"
+    elif command -v nmcli >/dev/null 2>&1; then
         stp_status=$(nmcli -t -f bridge.stp connection show "$LINUXBRIDGE" 2>/dev/null | cut -d: -f2 || true)
         port_type=$(nmcli -t -f bridge.port-type connection show "$LINUXBRIDGE" 2>/dev/null | cut -d: -f2 || true)
     elif command -v netplan >/dev/null 2>&1; then
@@ -244,7 +315,7 @@ check_stp_settings() {
     fi
     log "bridge.stp: ${stp_status:-unknown}, port-type: ${port_type:-unknown}"
 
-    if [[ "$stp_status" =~ ^(yes|true)$ ]]; then
+    if [[ "$stp_status" =~ ^(yes|true|on)$ ]]; then
         warn "STP is enabled – may delay VM networking."
         if [[ "$FORCE" == "true" || "$CHECK_ONLY" == "true" ]]; then
             log "Continuing."
@@ -256,6 +327,10 @@ check_stp_settings() {
 }
 
 check_firewall() {
+    if is_pve; then
+        log "Proxmox firewall: $(pve-firewall status 2>/dev/null || echo unknown)"
+        return
+    fi
     if ! command -v firewall-cmd >/dev/null 2>&1; then
         log "firewalld not installed."
         return
@@ -299,7 +374,7 @@ check_dns() {
         elif [[ ",${ptr,,}," != *",${fqdn,,},"* ]]; then
             warn "  $ip: PTR is $ptr, expected $fqdn"; ok=false
         fi
-        if ! virsh dominfo "$host" >/dev/null 2>&1 && ping -c1 -W1 "$ip" >/dev/null 2>&1; then
+        if ! vm_exists "$host" && ping -c1 -W1 "$ip" >/dev/null 2>&1; then
             warn "  $ip answers ping, but VM $host does not exist – address may be in use"; ok=false
         fi
         if [[ "$ok" == "true" ]]; then
@@ -326,23 +401,30 @@ check_dns() {
 #             YQ / SNAP SUPPORT
 #############################################
 
+# deploy.sh needs mikefarah/yq v4. Debian/Ubuntu's "yq" package is a different tool
+# (Python jq wrapper) with another syntax, so it is never installed from apt.
 check_install_yq() {
-    if command -v yq >/dev/null 2>&1; then
-        log "yq already installed"
-        return
+    local ver
+    if ! command -v yq >/dev/null 2>&1; then
+        if command -v dnf >/dev/null 2>&1; then
+            log "Installing yq..."
+            log_cmd dnf install -y yq
+        fi
     fi
-    log "Installing yq..."
-    if command -v apt >/dev/null 2>&1; then
-        log_cmd apt update -y
-        log_cmd apt install -y yq
-    elif command -v dnf >/dev/null 2>&1; then
-        log_cmd dnf install -y yq
-    elif command -v yum >/dev/null 2>&1; then
-        log_cmd yum install -y yq
-    else
-        err "No package manager found"
+    if ! command -v yq >/dev/null 2>&1; then
+        err "yq (https://github.com/mikefarah/yq, v4) is missing. Install it, e.g.:"
+        err "  curl -fsSLo /usr/local/bin/yq https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64"
+        err "  chmod 755 /usr/local/bin/yq"
+        err "(not 'apt install yq': that package is a different tool)"
         exit 1
     fi
+    ver=$(yq --version 2>&1 || true)
+    if [[ "$ver" != *mikefarah* ]]; then
+        err "yq found, but not mikefarah/yq v4: ${ver%%$'\n'*}"
+        err "Install https://github.com/mikefarah/yq (e.g. to /usr/local/bin/yq, ahead of $(command -v yq) in PATH)"
+        exit 1
+    fi
+    log "yq: ${ver##* }"
 }
 
 fix_yq_snap_access() {
@@ -376,17 +458,38 @@ add_unique() {  # add_unique ARRAYNAME VALUE
 #      all:    additionally every VM with a disk below BASEDIR, every node directory
 #              and every libvirt pool below BASEDIR (also orphaned ones)
 collect_cleanup_targets() {
-    local mode=$1 h d dir p path disk
-    CL_DOMS=(); CL_DIRS=(); CL_POOLS=()
+    local mode=$1 h d dir p path disk id
+    CL_DOMS=(); CL_DIRS=(); CL_POOLS=(); CL_TEMPLATES=()
 
     if [[ -f "$INSTALLERSOURCE" ]]; then
         mapfile -t NODE_IDS < <(node_ids)
         for h in "${NODE_IDS[@]}"; do
             h=$(node_hostname "$h")
             [[ -z "$h" || "$h" == "null" ]] && continue
-            virsh dominfo "$h" >/dev/null 2>&1 && add_unique CL_DOMS "$h"
+            vm_exists "$h" && add_unique CL_DOMS "$h"
             [[ -d "$(node_dir "$h")" ]] && add_unique CL_DIRS "$(node_dir "$h")"
         done
+    fi
+
+    if is_pve; then
+        # all: every VM tagged PVE_TAG (templates are kept) and every node directory
+        if [[ "$mode" == "all" ]]; then
+            while read -r id; do
+                [[ -z "$id" ]] && continue
+                local cfg
+                cfg=$(qm config "$id" 2>/dev/null || true)
+                [[ "$cfg" =~ (^|$'\n')tags:\ ([^$'\n']*) ]] || continue
+                [[ ";${BASH_REMATCH[2]};" == *";$PVE_TAG;"* ]] || continue
+                h=$(sed -n 's/^name: //p' <<< "$cfg")
+                if [[ "$cfg" == *$'\ntemplate: 1'* ]]; then add_unique CL_TEMPLATES "$h ($id)"
+                else add_unique CL_DOMS "$h"; fi
+            done < <(qm list 2>/dev/null | awk 'NR > 1 {print $1}')
+            for dir in "$BASEDIR"/*/; do
+                dir=${dir%/}
+                [[ -e "$dir/installer.yaml" || -e "$dir/$CONFIG_DRIVE_IMAGE" ]] && add_unique CL_DIRS "$dir"
+            done
+        fi
+        return 0
     fi
 
     if [[ "$mode" == "all" ]]; then
@@ -435,7 +538,15 @@ run_cleanup() {
     fi
 
     log "The following will be removed:"
-    for d in "${CL_DOMS[@]}";  do log "  VM    $d ($(virsh domstate "$d" 2>/dev/null || echo unknown))"; done
+    if is_pve; then
+        for d in "${CL_DOMS[@]}"; do
+            local id
+            id=$(pve_vmid "$d")
+            log "  VM    $d (VMID $id, $(qm status "$id" 2>/dev/null | awk '{print $2}'), incl. its disks)"
+        done
+    else
+        for d in "${CL_DOMS[@]}"; do log "  VM    $d ($(virsh domstate "$d" 2>/dev/null || echo unknown))"; done
+    fi
     for p in "${CL_POOLS[@]}"; do log "  pool  $p ($(pool_path "$p"))"; done
     for dir in "${CL_DIRS[@]}"; do log "  dir   $dir ($(du -sh "$dir" 2>/dev/null | cut -f1))"; done
     [[ "$stale_mount" == "true" ]] && log "  mount $MOUNT_POINT (left over)"
@@ -443,6 +554,7 @@ run_cleanup() {
         for f in "$BASEDIR"/*.qcow2; do
             [[ -f "$f" ]] && log "  keep  $(basename "$f") (base image)"
         done
+        for f in "${CL_TEMPLATES[@]}"; do log "  keep  template $f (qm destroy <VMID> removes it)"; done
     fi
 
     local confirm
@@ -453,6 +565,22 @@ run_cleanup() {
         return 0
     fi
 
+    if is_pve; then
+        for d in "${CL_DOMS[@]}"; do
+            local id
+            id=$(pve_vmid "$d")
+            [[ -z "$id" ]] && continue
+            if [[ "$(qm status "$id" 2>/dev/null)" == *running* ]]; then
+                log "Stopping $d ($id)..."
+                log_cmd qm stop "$id"
+            fi
+            # --purge: also from backup jobs/HA; disks on PVE storage go with the VM.
+            # The config drive (a plain file in the node directory) is removed with the directory.
+            log_cmd qm destroy "$id" --purge 1 --destroy-unreferenced-disks 1
+            log "Destroyed VM $d ($id)"
+        done
+        CL_DOMS=()
+    fi
     for d in "${CL_DOMS[@]}"; do
         if [[ "$(virsh domstate "$d" 2>/dev/null)" == "running" ]]; then
             log "Destroying $d..."
@@ -499,8 +627,59 @@ deploy_configs() {
     done
 }
 
+# Proxmox: template VM with the imported base image (created once per image, then reused).
+# Sets PVE_TEMPLATE_ID.
+pve_free_vmid() {
+    local id=$1
+    while ! pvesh get /cluster/nextid --vmid "$id" >/dev/null 2>&1; do id=$((id + 1)); done
+    echo "$id"
+}
+
+pve_ensure_template() {
+    local name id b
+    b=$(basename "$HSIMAGE" .qcow2)
+    name="hs-tmpl-${b//[^A-Za-z0-9.-]/-}"
+    id=$(pve_vmid "$name")
+    if [[ -n "$id" ]]; then
+        [[ "$(qm config "$id" 2>/dev/null)" == *$'\ntemplate: 1'* ]] \
+            || { err "VM $name ($id) exists but is not a template – remove or rename it"; exit 1; }
+        log "Using template $name (VMID $id)"
+        PVE_TEMPLATE_ID=$id
+        return 0
+    fi
+    id=$(pve_free_vmid "$PVE_TEMPLATE_VMID")
+    log "Creating template $name (VMID $id): one-time import of $(basename "$HSIMAGE") to $PVE_STORAGE..."
+    pve_cmd qm create "$id" --name "$name" --ostype l26 --machine q35 --memory 2048 \
+        --virtio0 "$PVE_STORAGE:0,import-from=$HSIMAGE" --boot order=virtio0 \
+        --tags "$PVE_TAG" --description "Hammerspace base image $HSIMAGE (imported by deploy.sh)"
+    log_cmd qm template "$id"
+    PVE_TEMPLATE_ID=$id
+}
+
+# Proxmox: one linked clone of the template per node (not started yet).
+pve_create_root_disks() {
+    local nid host id vol dev
+    pve_ensure_template
+    mapfile -t NODE_IDS < <(node_ids)
+    for nid in "${NODE_IDS[@]}"; do
+        host=$(node_hostname "$nid")
+        id=$(pve_free_vmid "$PVE_VMID_START")
+        log_cmd qm clone "$PVE_TEMPLATE_ID" "$id" --name "$host" --full 0
+        log "Created $host (VMID $id, linked clone of template $PVE_TEMPLATE_ID)"
+        if [[ "$BOOT_MODE" == "uefi" && "$UEFI_GRUBENV_FIX" == "true" ]]; then
+            vol=$(qm config "$id" | sed -n 's/^virtio0: \([^,]*\).*/\1/p')
+            dev=$(pvesm path "$vol")
+            command -v udevadm >/dev/null 2>&1 && udevadm settle
+            local fmt=raw
+            [[ "$dev" == *.qcow2 ]] && fmt=qcow2
+            fix_uefi_grubenv "$dev" "$fmt" "$host"
+        fi
+    done
+}
+
 # Each node gets a qcow2 overlay on the (unchanged, read-only used) base image.
 create_root_disks() {
+    if is_pve; then pve_create_root_disks; return; fi
     local fmt overlay
     fmt=$(qemu-img info "$HSIMAGE" | awk -F': ' '/^file format/{print $2; exit}')
     [[ "$fmt" == "qcow2" ]] || { err "$HSIMAGE is '$fmt', expected qcow2"; exit 1; }
@@ -512,17 +691,17 @@ create_root_disks() {
         log_cmd qemu-img create -f qcow2 -F qcow2 -b "$HSIMAGE" "$overlay"
         log "Created $overlay (backing file $(basename "$HSIMAGE"))"
         if [[ "$BOOT_MODE" == "uefi" && "$UEFI_GRUBENV_FIX" == "true" ]]; then
-            fix_uefi_grubenv "$overlay"
+            fix_uefi_grubenv "$overlay" qcow2 "$HOSTNAME"
         fi
     done
 }
 
 # Workaround for images whose EFI grubenv lacks UEFI_GRUBENV_OPTS (see CONFIG).
-# Reads the EFI partition through the overlay, replaces EFI/rocky/grubenv with mtools and
-# writes only the changed 4 KiB blocks back into the overlay (qemu-io). Base image untouched.
+# Reads the EFI partition through the node's disk, replaces EFI/rocky/grubenv with mtools and
+# writes only the changed 4 KiB blocks back (qemu-io). Base image / template untouched.
+# $1 = node disk (qcow2 overlay, or the clone's zvol/LV/file on Proxmox), $2 = qcow2|raw, $3 = node
 fix_uefi_grubenv() {
-    local overlay=$1 node vsize start size part="" psize opts newopts env o blk n=0 check
-    node=$(basename "$(dirname "$overlay")")
+    local overlay=$1 dfmt=$2 node=$3 vsize start size part="" psize opts newopts env o blk n=0 check
     local tool
     for tool in mcopy qemu-io sfdisk cmp; do
         if ! command -v "$tool" >/dev/null 2>&1; then
@@ -536,12 +715,12 @@ fix_uefi_grubenv() {
     # GPT: first MiB of the disk in a sparse file of the virtual size
     vsize=$(qemu-img info --output=json "$overlay" | yq -p json '.["virtual-size"]')
     truncate -s "$vsize" "$t/disk.raw"
-    qemu-img dd -f qcow2 -O raw bs=1M count=1 if="$overlay" of="$t/head.raw" >/dev/null
+    qemu-img dd -f "$dfmt" -O raw bs=1M count=1 if="$overlay" of="$t/head.raw" >/dev/null
     dd if="$t/head.raw" of="$t/disk.raw" conv=notrunc status=none
     # small partitions (< 2 GiB): the one with EFI/rocky/grubenv
     # (qemu-img dd: count includes skip)
     while read -r start size; do
-        qemu-img dd -f qcow2 -O raw bs=512 skip="$start" count=$((start + size)) \
+        qemu-img dd -f "$dfmt" -O raw bs=512 skip="$start" count=$((start + size)) \
             if="$overlay" of="$t/part.raw" >/dev/null
         if mcopy -n -i "$t/part.raw" ::EFI/rocky/grubenv "$t/grubenv" 2>/dev/null; then
             part=$start; psize=$size; break
@@ -578,16 +757,16 @@ fix_uefi_grubenv() {
     while read -r blk; do
         dd if="$t/part.new" of="$t/blk" bs=4096 skip="$blk" count=1 status=none
         o=$(( part * 512 + blk * 4096 ))
-        qemu-io -f qcow2 -c "write -s $t/blk $o 4096" "$overlay" >/dev/null
+        qemu-io -f "$dfmt" -c "write -s $t/blk $o 4096" "$overlay" >/dev/null
         n=$((n + 1))
     done < <({ cmp -l "$t/part.raw" "$t/part.new" || true; } | awk '{print int(($1 - 1) / 4096)}' | uniq)
     # read back through the overlay (no "| grep -q": SIGPIPE with pipefail)
-    qemu-img dd -f qcow2 -O raw bs=512 skip="$part" count=$((part + psize)) \
+    qemu-img dd -f "$dfmt" -O raw bs=512 skip="$part" count=$((part + psize)) \
         if="$overlay" of="$t/check.raw" >/dev/null
     check=$(mcopy -n -i "$t/check.raw" ::EFI/rocky/grubenv - 2>/dev/null || true)
     rm -rf -- "$t"
     if [[ "$check" == *"kernelopts=$newopts"* ]]; then
-        log "  $node: EFI grubenv patched (+ $UEFI_GRUBENV_OPTS, $n block(s) in the overlay)"
+        log "  $node: EFI grubenv patched (+ $UEFI_GRUBENV_OPTS, $n block(s) written to the node disk)"
     else
         err "  $node: EFI grubenv patch could not be verified"
         return 1
@@ -635,7 +814,49 @@ vnc_graphics() {
     echo "vnc,listen=$VM_VNC_LISTEN,password=$pw"
 }
 
+# Proxmox: size the clones, attach config drive and data disk, start them.
+# Disk order as with libvirt: vda root, vdb config drive, vdc data.
+# PVE only attaches volumes of a storage, so the config drive image is imported into a small
+# volume on PVE_STORAGE (slot PVE_CD_SLOT) and the file (with cluster.password) deleted.
+PVE_CD_SLOT="virtio1"
+pve_deploy_vms() {
+    local nid host dir id ha vcpus mem data
+    local -a fw_args=()
+    if [[ "$BOOT_MODE" == "uefi" ]]; then
+        fw_args=(--bios ovmf --efidisk0 "$PVE_STORAGE:1,efitype=4m,pre-enrolled-keys=0")
+        log "Firmware: UEFI (OVMF, Secure Boot off)"
+    else
+        log "Firmware: BIOS (SeaBIOS)"
+    fi
+    mapfile -t NODE_IDS < <(node_ids)
+    for nid in "${NODE_IDS[@]}"; do
+        host=$(node_hostname "$nid")
+        dir="$(node_dir "$host")"
+        id=$(pve_vmid "$host")
+        [[ -n "$id" ]] || { err "VM $host not found"; exit 1; }
+        ha=$(yq -r ".nodes[\"$nid\"].ha_mode" "$INSTALLERSOURCE" 2>/dev/null || echo "null")
+        if [[ "$ha" != "null" ]]; then
+            vcpus=$ANVIL_VM_VCPUS; mem=$ANVIL_VM_MEMORY; data=$ANVIL_VM_DISK_DATA_SIZE
+        else
+            vcpus=$DSX_VM_VCPUS; mem=$DSX_VM_MEMORY; data=$DSX_VM_DISK_DATA_SIZE
+        fi
+        log "Deploying $host (VMID $id, $vcpus vCPU, $mem MiB, data ${data}G)..."
+        pve_cmd qm set "$id" --cores "$vcpus" --sockets 1 --memory "$mem" --balloon 0 \
+            --cpu host --ostype l26 --machine q35 \
+            --net0 "virtio,bridge=$PVE_BRIDGE" \
+            --"$PVE_CD_SLOT" "$PVE_STORAGE:0,import-from=$dir/$CONFIG_DRIVE_IMAGE" \
+            --virtio2 "$PVE_STORAGE:$data" \
+            --serial0 socket --boot order=virtio0 \
+            "${fw_args[@]}" \
+            --tags "$PVE_TAG" \
+            --description "Hammerspace node $host from $(basename "$INSTALLERSOURCE") (deploy.sh)"
+        rm -f -- "$dir/$CONFIG_DRIVE_IMAGE"
+        pve_cmd qm start "$id"
+    done
+}
+
 deploy_vms() {
+    if is_pve; then pve_deploy_vms; return; fi
     local graphics
     graphics=$(vnc_graphics)
     if [[ "$graphics" == *password=* ]]; then
@@ -691,6 +912,18 @@ deploy_vms() {
 }
 
 show_vnc_ports() {
+    if is_pve; then
+        local nid host id addr
+        addr=$(hostname -I 2>/dev/null | awk '{print $1}')
+        log "Consoles (Proxmox web UI, or 'qm terminal <VMID>' for the serial console):"
+        mapfile -t NODE_IDS < <(node_ids)
+        for nid in "${NODE_IDS[@]}"; do
+            host=$(node_hostname "$nid")
+            id=$(pve_vmid "$host")
+            [[ -n "$id" ]] && log "  $host -> https://${addr:-<proxmox>}:8006/?console=kvm&novnc=1&vmid=$id&node=$(hostname -s)"
+        done
+        return 0
+    fi
     log "Active VNC sessions:"
     local vm disp num
     mapfile -t RUNNING_VMS < <(virsh list --name | grep -v '^$' || true)
@@ -913,8 +1146,15 @@ remove_config_drives() {
             host=$(node_hostname "$nid")
             vm="$host"
             img="$(node_dir "$host")/$CONFIG_DRIVE_IMAGE"
-            virsh dominfo "$vm" >/dev/null 2>&1 || continue
-            target=$(virsh domblklist "$vm" | awk -v p="$img" '$2 == p {print $1}')
+            vm_exists "$vm" || continue
+            if is_pve; then
+                vm=$(pve_vmid "$host")
+                # config drive: the 16 MiB volume in PVE_CD_SLOT (root and data disk are GiB-sized)
+                target=$(qm config "$vm" | awk -v s="$PVE_CD_SLOT:" '$1 == s && /size=16M/ {sub(/:$/, "", $1); print $1}')
+                [[ -z "$target" ]] && continue
+            else
+                target=$(virsh domblklist "$vm" | awk -v p="$img" '$2 == p {print $1}')
+            fi
             if [[ -z "$target" ]]; then
                 [[ -e "$img" ]] && rm -f -- "$img"
                 continue
@@ -922,6 +1162,22 @@ remove_config_drives() {
             if [[ "$NODES_ALL_ONLINE" != "true" ]] && ! node_installed "$nid"; then
                 pending=$((pending + 1))
                 [[ "$wait" == "true" ]] || log "  $host: installation not finished yet – config drive kept"
+                continue
+            fi
+            if is_pve; then
+                local vol unused
+                vol=$(qm config "$vm" | sed -n "s/^$target: \([^,]*\).*/\1/p")
+                # running VM: hot-unplug; the volume becomes unusedN. If it cannot be
+                # unplugged, the removal stays a pending change until the VM is stopped.
+                qm set "$vm" --delete "$target" >/dev/null
+                if [[ $'\n'"$(qm config "$vm" --current)" == *$'\n'"$target: "* ]]; then
+                    warn "  $host: config drive ($target) could not be hot-unplugged – removed at the next VM stop"
+                    continue
+                fi
+                unused=$(qm config "$vm" | awk -v v="$vol" '$1 ~ /^unused[0-9]+:$/ && $2 == v {sub(/:$/, "", $1); print $1}')
+                [[ -n "$unused" ]] && qm set "$vm" --delete "$unused" >/dev/null
+                rm -f -- "$img"
+                log "  $host: config drive ($target, $vol) detached and deleted"
                 continue
             fi
             state=$(virsh domstate "$vm" 2>/dev/null || true)
@@ -954,6 +1210,7 @@ remove_config_drives() {
 main() {
     parse_args "$@"
     resolve_paths
+    select_platform
     if [[ "$CONFIG_SET" != "true" && "$CLEANUP_ONLY" != "true" ]]; then
         err "--config FILE is required, e.g.:"
         err "  $0 --config $BASEDIR/examples/installer-standalone.yaml"
@@ -965,6 +1222,7 @@ main() {
     log "config: ${INSTALLERSOURCE:-(none)}"
     log "image:  $HSIMAGE"
     log "boot:   $BOOT_MODE"
+    log "platform: $PLATFORM"
 
     check_install_yq
     fix_yq_snap_access
@@ -1019,7 +1277,11 @@ main() {
     create_root_disks
     deploy_config_drive
     deploy_vms
-    virsh list --all | while IFS= read -r l; do log "$l"; done
+    if is_pve; then
+        qm list | while IFS= read -r l; do log "$l"; done
+    else
+        virsh list --all | while IFS= read -r l; do log "$l"; done
+    fi
     show_vnc_ports
     local duration=$(( $(date +%s) - start_time ))
     log "Total deployment time: ${duration}s ($(printf "%dm %ds" $((duration/60)) $((duration%60))))"

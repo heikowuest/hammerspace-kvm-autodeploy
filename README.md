@@ -1,7 +1,8 @@
-Hammerspace Autodeployment Script for KVM-based cluster deployment
+Hammerspace Autodeployment Script for KVM-based cluster deployment (libvirt or Proxmox VE)
 
 Overview
-This script automates the deployment of a Hammerspace cluster (standalone Anvil or HA pair, plus DSX nodes) on a KVM host.
+This script automates the deployment of a Hammerspace cluster (standalone Anvil or HA pair, plus DSX nodes) on a KVM host
+with libvirt or on Proxmox VE.
 It validates the environment, prepares per-node data, launches all VMs and can wait until the cluster is up.
 
 Requirements:
@@ -11,12 +12,14 @@ Requirements:
   (HA Anvil pair with VIP + 2 DSX). Copy one, set your IPs, hostnames and password.
 - Hammerspace qcow2 image (this version tested with 5.3.1-1242 on Rocky Linux 10.3; 5.1 and 5.2 ran with
   the previous version of the script)
-- KVM host with virt-install, a Linux bridge (default br0), yq (mikefarah v4), qemu-img, dosfstools, curl,
-  mtools (for --uefi); dig (bind-utils) for the DNS check
+- libvirt: KVM host with virt-install, a Linux bridge (default br0)
+- Proxmox VE 9: a bridge (default vmbr0) and a VM storage (default local-zfs), see "Proxmox VE" below
+- yq from https://github.com/mikefarah/yq (v4; not the Debian/Ubuntu "yq" package, which is a different
+  tool), qemu-img, dosfstools, curl, mtools (for --uefi); dig (bind-utils / dnsutils) for the DNS check
 - run as root
 
 Key Features:
-- Works with Rocky / RHEL 9 and 10 and Ubuntu 22.04 or later
+- Works with Rocky / RHEL 9 and 10, Ubuntu 22.04 or later (libvirt) and Proxmox VE 9
 - Automatic detection of KVM bridges and STP configuration
 - DNS check of all nodes (A and PTR record, IP already in use) – information only, never aborts
 - Node root disks are thin qcow2 overlays on the base image: a deployment takes seconds and a few MB
@@ -30,6 +33,7 @@ Key Features:
 Command Line Options
 --config FILE      Installer YAML (required, except for --cleanup and --help)
 --image FILE       Hammerspace qcow2 base image (default: HSIMAGE in deploy.sh, next to the script)
+--platform P       libvirt or proxmox (default: proxmox if "qm" exists, else libvirt)
 --vnc-password PW  VNC password (default: cluster.password from the YAML, 'none' = no password)
 --uefi             UEFI firmware (OVMF, Secure Boot off) instead of BIOS, see Notes
 --force            Skips all interactive prompts and runs in non-interactive mode
@@ -48,6 +52,8 @@ Examples
 ./deploy.sh --config my-cluster.yaml --verify           is the cluster up? prints https://<IP>:8443
 ./deploy.sh --cleanup                                   show and remove everything deployed (no --config needed)
 ./deploy.sh --cleanup --config my-standalone.yaml       remove only the nodes of this YAML
+./deploy.sh --config my-standalone.yaml --image /var/lib/vz/import/hammerspace-5.3.1-1242.qcow2 --wait
+                                                        on Proxmox VE (image in the import directory)
 
 Deployment Workflow
 
@@ -91,6 +97,23 @@ a Secondary Anvil (passive; SSH on its own IP opens early in the installer, so i
 a DSX when it serves NFS (port 2049). Nodes that are not finished keep their drive; run the command again later.
 The per-node installer.yaml copies are created with mode 600.
 
+Proxmox VE
+On a Proxmox VE host (qm present, or --platform proxmox) the script uses qm/pvesm instead of virt-install/virsh:
+- The base image is imported once into a template VM "hs-tmpl-<image name>" (first free VMID from 9000) on
+  PVE_STORAGE (default local-zfs). Later deployments reuse it.
+- Every node is a linked clone of the template (first free VMIDs from 9101): q35, CPU type host, virtio NIC on
+  PVE_BRIDGE (default vmbr0), virtio disks as with libvirt (vda root, vdb config drive, vdc data), serial console.
+  All VMs get the tag hs-autodeploy.
+- PVE only attaches volumes of a storage: the config drive is imported as a 16 MiB volume and the local image
+  file (with cluster.password) is deleted right away. Removing the config drive deletes that volume.
+- --uefi: OVMF with an EFI disk without pre-enrolled keys (Secure Boot off); the grubenv fix (see Notes) is
+  written to the clone's disk.
+- No VNC ports: the script prints links to the console in the Proxmox web UI ("qm terminal <VMID>" for the
+  serial console). --vnc-password is ignored.
+- --cleanup destroys the VMs incl. their disks (qm destroy --purge). Without --config it removes every VM
+  tagged hs-autodeploy, but keeps the template; remove that with "qm destroy <VMID>" once no clone is left.
+- Settings at the top of deploy.sh: PVE_STORAGE, PVE_BRIDGE, PVE_TEMPLATE_VMID, PVE_VMID_START, PVE_TAG.
+
 Notes
 - Keep the base image unchanged and in place as long as a VM deployed from it exists: the node disks are
   overlays and read from it.
@@ -103,4 +126,4 @@ Notes
   net.ifnames=0 there, nothing is changed, so the workaround switches itself off once the image is fixed.
   Set UEFI_GRUBENV_FIX=false in deploy.sh to disable it.
 - VNC only uses the first 8 characters of a password.
-- virt-install creates a libvirt storage pool per node directory; --cleanup removes these as well.
+- libvirt: virt-install creates a storage pool per node directory; --cleanup removes these as well.
