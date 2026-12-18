@@ -20,6 +20,7 @@ Key Features:
 - VNC protected with a password (default: cluster.password from the YAML, first 8 characters)
 - Verify that the cluster is up via the management API, optionally waiting for the installation
 - Cleanup of VMs, node directories, libvirt storage pools and UEFI NVRAM, with a preview and a prompt
+- Removes the config drive (contains the cluster password) from every node once its installation is finished
 - Snap-based yq auto-detection and fix for Ubuntu
 - Interactive or fully automatic (--force) modes
 
@@ -32,6 +33,7 @@ Command Line Options
 --check            Only runs the checks (KVM, STP, firewall, DNS), no deployment
 --verify           Only checks whether the deployed Hammerspace is up and prints its URL
 --wait             Waits up to 45 minutes until Hammerspace is up (after a deployment, or with --verify)
+--remove-config-drives  Only detaches and deletes the config drives of finished nodes (no login)
 --cleanup          Removes all Hammerspace VMs, node directories and libvirt pools below the script
                    directory. Shows everything first and asks; base images are kept
 --help             Displays usage instructions and exits
@@ -66,12 +68,23 @@ Deployment Workflow
 - Displays the VM list and VNC ports. With --wait it waits until the management API answers.
 
 Verify
---verify logs in to https://<IP>:8443/mgmt/v1.2/rest/login as admin with cluster.password from the YAML.
+--verify logs in to https://<IP>:8443/mgmt/v1.2/rest/login as admin with cluster.password from the YAML,
+then reads GET /nodes (HTTP basic auth, works before the EULA is accepted) and checks that every node of the
+YAML is in the cluster and ONLINE (with type and software version). Exit code 0 only if all nodes are ONLINE.
 <IP> is the cluster VIP (cluster.metadata.ips) or, without one, the IP of the Anvil.
 - "EULA not accepted" or a successful login: the cluster is up and the password works.
   Accept the EULA once in the web UI.
 - "Access denied.": the API is up, but the password from the YAML was not accepted.
-The password is passed to curl via stdin, not on the command line.
+The password is passed to curl via stdin or a temporary 0600 file, never on the command line.
+
+Config drives
+Each node gets a small config drive with its installer.yaml (incl. cluster.password). It is only needed for
+the first installation. --verify and --wait detach the drives once GET /nodes reports every node ONLINE
+(live, no reboot) and delete them. --remove-config-drives does only this, without logging in;
+then "finished" is detected per node from open ports: a Standalone or Primary Anvil answers on port 8443,
+a Secondary Anvil (passive; SSH on its own IP opens early in the installer, so it is no signal) when the cluster VIP answers,
+a DSX when it serves NFS (port 2049). Nodes that are not finished keep their drive; run the command again later.
+The per-node installer.yaml copies are created with mode 600.
 
 Notes
 - Keep the base image unchanged and in place as long as a VM deployed from it exists: the node disks are

@@ -10,7 +10,7 @@ set -Eeuo pipefail
 #  and Claude (Anthropic)                   #
 #############################################
 
-SCRIPT_VERSION="2026-12-17.6"
+SCRIPT_VERSION="2026-12-18.4"
 
 #############################################
 #                 CONFIG
@@ -78,6 +78,7 @@ log_cmd() {
 }
 
 CD_MOUNTED=false
+NODES_ALL_ONLINE=false
 
 release_config_drive() {
     if [[ "$CD_MOUNTED" == "true" ]]; then
@@ -118,7 +119,10 @@ Options:
   --check               Only run the checks (KVM, STP, firewall, DNS) and exit
   --verify              Only check whether the deployed Hammerspace is up (API login) and exit
   --wait                Wait up to $((VERIFY_TIMEOUT / 60)) min until Hammerspace is up: after a deployment,
-                        or together with --verify
+                        or together with --verify. When Hammerspace is up, --verify and --wait
+                        detach and delete the config drives of all finished nodes (live, no reboot)
+  --remove-config-drives Only detach and delete the config drives of finished nodes, no login
+                        (Anvil: API answers, Secondary: cluster VIP answers, DSX: NFS); --wait: wait
   --cleanup             Remove all Hammerspace VMs, node directories and libvirt pools
                         below the script directory (shows everything and asks first)
   --help                Show this help message and exit
@@ -135,6 +139,7 @@ parse_args() {
     CHECK_ONLY=false
     VERIFY_ONLY=false
     WAIT=false
+    REMOVE_CD_ONLY=false
     CONFIG_SET=false
     IMAGE_SET=false
     while [[ $# -gt 0 ]]; do
@@ -146,6 +151,7 @@ parse_args() {
             --uefi)          BOOT_MODE="uefi" ;;
             --verify)        VERIFY_ONLY=true ;;
             --wait)          WAIT=true ;;
+            --remove-config-drives) REMOVE_CD_ONLY=true ;;
             --config)        [[ $# -ge 2 ]] || { err "--config needs a file"; exit 1; }
                              INSTALLERSOURCE="$2"; CONFIG_SET=true; shift ;;
             --config=*)      INSTALLERSOURCE="${1#*=}"; CONFIG_SET=true ;;
@@ -487,6 +493,7 @@ deploy_configs() {
         mkdir -p "$(node_dir "$HOSTNAME")"
         cp "$INSTALLERSOURCE" "$(node_dir "$HOSTNAME")/installer.yaml"
         yq -i ".node_index = \"$nid\"" "$(node_dir "$HOSTNAME")/installer.yaml"
+        chmod 600 "$(node_dir "$HOSTNAME")/installer.yaml"   # contains cluster.password
         log "Prepared $(node_dir "$HOSTNAME")/installer.yaml"
     done
 }
@@ -762,7 +769,56 @@ node_reachability() {
     done
 }
 
-# $1 = true: retry until VERIFY_TIMEOUT. Returns 0 if Hammerspace is up.
+# GET /nodes with HTTP basic auth (works before the EULA is accepted) and compare it with
+# the nodes in the YAML. Credentials go to curl in a 0600 config file, not on the command line.
+# Sets NODES_TABLE / NODES_STATE / NODES_TOTAL.
+# Return: 0 = all nodes ONLINE, 1 = node missing or not ONLINE, 2 = node list not available.
+cluster_nodes_check() {
+    local ip=$1 pw cfg resp code body list nid host line name type mode state missing=0
+    pw=$(yq '.cluster.password // ""' "$INSTALLERSOURCE")
+    cfg=$(umask 077; mktemp)
+    esc() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+    printf 'user = "%s:%s"\n' "$(esc "$VERIFY_USER")" "$(esc "$pw")" > "$cfg"
+    resp=$(curl -sk --max-time 20 -K "$cfg" -w '\n%{http_code}' \
+        "https://$ip:$VERIFY_PORT/mgmt/v1.2/rest/nodes" 2>/dev/null || true)
+    rm -f -- "$cfg"
+    code=${resp##*$'\n'}
+    body=${resp%$'\n'*}
+    NODES_TABLE=""; NODES_TOTAL=0
+    if [[ "$code" != "200" ]]; then
+        NODES_STATE="GET /nodes: HTTP ${code:-000}"; return 2
+    fi
+    # name|type|mode|state|ip per cluster node
+    list=$(printf '%s' "$body" | yq -p json '.[] | (.name // "") + "|" + (.productNodeType // "")
+        + "|" + (.nodeMode // "") + "|" + (.nodeState // "") + "|" + (.swVersion.version // "")' \
+        2>/dev/null) || { NODES_STATE="GET /nodes: unexpected answer"; return 2; }
+    mapfile -t NODE_IDS < <(node_ids)
+    for nid in "${NODE_IDS[@]}"; do
+        host=$(node_hostname "$nid")
+        NODES_TOTAL=$((NODES_TOTAL + 1))
+        line=$(printf '%s\n' "$list" | awk -F'|' -v h="$host" '$1 == h || index($1, h ".") == 1' | head -1)
+        if [[ -z "$line" ]]; then
+            NODES_TABLE+=$(printf '%-14s %-7s %-10s %-10s %-14s %s' "$host" "-" "-" "-" "-" "NOT IN CLUSTER")$'\n'
+            missing=$((missing + 1)); continue
+        fi
+        IFS='|' read -r name type mode state ver <<< "$line"
+        if [[ "$mode" == "ONLINE" ]]; then
+            NODES_TABLE+=$(printf '%-14s %-7s %-10s %-10s %-14s %s' "$host" "$type" "$mode" "$state" "${ver:--}" "ok")$'\n'
+        else
+            NODES_TABLE+=$(printf '%-14s %-7s %-10s %-10s %-14s %s' "$host" "$type" "${mode:--}" "${state:--}" "${ver:--}" "NOT ONLINE")$'\n'
+            missing=$((missing + 1))
+        fi
+    done
+    NODES_TABLE=${NODES_TABLE%$'\n'}
+    if [[ $missing -gt 0 ]]; then
+        NODES_STATE="$missing of $NODES_TOTAL node(s) not in the cluster or not ONLINE"; return 1
+    fi
+    NODES_STATE="all $NODES_TOTAL node(s) ONLINE"
+    NODES_ALL_ONLINE=true   # remove_config_drives: no per-node port check needed
+    return 0
+}
+
+# $1 = true: retry until VERIFY_TIMEOUT. Returns 0 if Hammerspace is up and all nodes are ONLINE.
 verify_cluster() {
     local wait=$1 ip rc deadline
     management_ip
@@ -773,14 +829,37 @@ verify_cluster() {
     fi
     log "Verifying Hammerspace on $ip ($MGMT_KIND)..."
     deadline=$(( $(date +%s) + VERIFY_TIMEOUT ))
+    local nrc
     while true; do
         rc=0
         check_cluster_once "$ip" || rc=$?
         if [[ $rc -eq 0 ]]; then
+            nrc=0
+            cluster_nodes_check "$ip" || nrc=$?
+            if [[ $nrc -eq 1 && "$wait" == "true" && $(date +%s) -lt $deadline ]]; then
+                log "  $(date +%H:%M:%S) API up, $NODES_STATE – next check in ${VERIFY_INTERVAL}s"
+                sleep "$VERIFY_INTERVAL"
+                continue
+            fi
             log "Hammerspace is $VERIFY_STATE"
             log "  Web UI / API: https://$ip:$VERIFY_PORT   (user: $VERIFY_USER)"
-            node_reachability
-            return 0
+            if [[ $nrc -eq 2 ]]; then
+                warn "Node list not available ($NODES_STATE) – only ping checked"
+                node_reachability
+                return 0
+            fi
+            log "Cluster nodes (GET /nodes):"
+            local l
+            while IFS= read -r l; do
+                if [[ "$l" == *"  ok"* ]]; then log "  $l"; else warn "  $l"; fi
+            done <<< "$NODES_TABLE"
+            if [[ $nrc -eq 0 ]]; then
+                log "All $NODES_TOTAL node(s) from $(basename "$INSTALLERSOURCE") are in the cluster and ONLINE"
+                return 0
+            fi
+            err "Cluster incomplete: $NODES_STATE"
+            [[ "$wait" == "true" ]] && err "Gave up after $((VERIFY_TIMEOUT / 60)) min"
+            return 1
         fi
         if [[ $rc -eq 2 || "$wait" != "true" || $(date +%s) -ge $deadline ]]; then
             err "Hammerspace on $ip: $VERIFY_STATE"
@@ -788,6 +867,81 @@ verify_cluster() {
             return 1
         fi
         log "  $(date +%H:%M:%S) $VERIFY_STATE – next check in ${VERIFY_INTERVAL}s"
+        sleep "$VERIFY_INTERVAL"
+    done
+}
+
+api_answers() {  # any HTTP answer from the management API on $1
+    local code
+    code=$(curl -sk --max-time 5 -o /dev/null -w '%{http_code}' \
+        "https://$1:$VERIFY_PORT/mgmt/v1.2/rest/cntl" 2>/dev/null || true)
+    [[ -n "$code" && "$code" != "000" ]]
+}
+
+port_open() { timeout 3 bash -c "</dev/tcp/$1/$2" 2>/dev/null; }
+
+# Installation finished on a node? Without login:
+#  - Standalone / Primary Anvil: answers on the API port
+#  - Secondary Anvil (passive, own IP only has SSH, which is open early in the installer):
+#    cluster VIP answers = HA pair formed (measured: Secondary was ONLINE then; --verify checks exactly)
+#  - DSX: serves NFS (2049) once its volumes are exported
+node_installed() {
+    local nid=$1 ip ha vip
+    ip=$(node_ip "$nid")
+    [[ -z "$ip" ]] && return 1
+    ha=$(yq -r ".nodes[\"$nid\"].ha_mode" "$INSTALLERSOURCE" 2>/dev/null || echo "null")
+    case "$ha" in
+        null)      port_open "$ip" 2049 ;;
+        Secondary)
+            vip=$(yq '.cluster.metadata.ips // [] | .[0] // ""' "$INSTALLERSOURCE" | cut -d/ -f1)
+            [[ -n "$vip" ]] && api_answers "$vip" ;;
+        *)         api_answers "$ip" ;;
+    esac
+}
+
+# The config drive (installer.yaml incl. cluster.password) is only needed for the first
+# installation. Detach it from each node whose installation is finished (live, no reboot)
+# and delete the image. $1 = true: wait for unfinished nodes until VERIFY_TIMEOUT.
+remove_config_drives() {
+    local wait=$1 nid host vm img target state deadline pending
+    deadline=$(( $(date +%s) + VERIFY_TIMEOUT ))
+    mapfile -t NODE_IDS < <(node_ids)
+    while true; do
+        pending=0
+        for nid in "${NODE_IDS[@]}"; do
+            host=$(node_hostname "$nid")
+            vm="$host"
+            img="$(node_dir "$host")/$CONFIG_DRIVE_IMAGE"
+            virsh dominfo "$vm" >/dev/null 2>&1 || continue
+            target=$(virsh domblklist "$vm" | awk -v p="$img" '$2 == p {print $1}')
+            if [[ -z "$target" ]]; then
+                [[ -e "$img" ]] && rm -f -- "$img"
+                continue
+            fi
+            if [[ "$NODES_ALL_ONLINE" != "true" ]] && ! node_installed "$nid"; then
+                pending=$((pending + 1))
+                [[ "$wait" == "true" ]] || log "  $host: installation not finished yet – config drive kept"
+                continue
+            fi
+            state=$(virsh domstate "$vm" 2>/dev/null || true)
+            if [[ "$state" == "running" ]]; then
+                virsh detach-disk "$vm" "$target" --persistent --live >/dev/null
+            else
+                virsh detach-disk "$vm" "$target" --config >/dev/null
+            fi
+            rm -f -- "$img"
+            log "  $host: config drive ($target) detached and deleted"
+        done
+        [[ $pending -eq 0 ]] && return 0
+        if [[ "$wait" != "true" ]]; then
+            log "Run '$0 --remove-config-drives' again once all nodes are installed."
+            return 0
+        fi
+        if [[ $(date +%s) -ge $deadline ]]; then
+            warn "$pending node(s) not finished after $((VERIFY_TIMEOUT / 60)) min – config drives kept"
+            return 1
+        fi
+        log "  $(date +%H:%M:%S) $pending node(s) still installing – next check in ${VERIFY_INTERVAL}s"
         sleep "$VERIFY_INTERVAL"
     done
 }
@@ -820,9 +974,16 @@ main() {
 
     [[ -f "$INSTALLERSOURCE" ]] || { err "Installer YAML missing: $INSTALLERSOURCE"; exit 1; }
 
+    if [[ "$REMOVE_CD_ONLY" == "true" ]]; then
+        local rrc=0
+        remove_config_drives "$WAIT" || rrc=$?
+        exit "$rrc"
+    fi
+
     if [[ "$VERIFY_ONLY" == "true" ]]; then
         local vrc=0
         verify_cluster "$WAIT" || vrc=$?
+        [[ $vrc -eq 0 ]] && { remove_config_drives "$WAIT" || vrc=$?; }
         exit "$vrc"
     fi
 
@@ -853,6 +1014,7 @@ main() {
     local vrc=0
     if [[ "$WAIT" == "true" ]]; then
         verify_cluster true || vrc=$?
+        [[ $vrc -eq 0 ]] && { remove_config_drives true || vrc=$?; }
         duration=$(( $(date +%s) - start_time ))
         log "Total time incl. installation: $(printf "%dm %ds" $((duration/60)) $((duration%60)))"
     else
