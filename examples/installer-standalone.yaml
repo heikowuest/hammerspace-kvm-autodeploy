@@ -38,10 +38,10 @@ nodes:
     networks:
       eth0:
         cluster_ips:
-          - 10.49.101.31
+          - 10.49.101.31 # the DSX joins the cluster via the Anvil IP
         dhcp: false
         ips:
-          - 10.49.101.32/24
+          - 10.49.101.33/24 # same DSX IP as in installer-cluster.yaml
         roles:
           - data
           - mgmt
