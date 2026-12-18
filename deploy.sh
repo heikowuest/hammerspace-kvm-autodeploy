@@ -10,7 +10,7 @@ set -Eeuo pipefail
 #  and Claude (Anthropic)                   #
 #############################################
 
-SCRIPT_VERSION="2026-12-18.5"
+SCRIPT_VERSION="2026-12-18.6"
 
 #############################################
 #                 CONFIG
@@ -124,8 +124,9 @@ Options:
                         detach and delete the config drives of all finished nodes (live, no reboot)
   --remove-config-drives Only detach and delete the config drives of finished nodes, no login
                         (Anvil: API answers, Secondary: cluster VIP answers, DSX: NFS); --wait: wait
-  --cleanup             Remove all Hammerspace VMs, node directories and libvirt pools
-                        below the script directory (shows everything and asks first)
+  --cleanup             Remove Hammerspace VMs, node directories and libvirt pools (shows
+                        everything and asks first). With --config: only the nodes of that
+                        YAML; without: everything deployed below the script directory
   --help                Show this help message and exit
 
 The node disks are qcow2 overlays on the base image: keep the base image unchanged
@@ -969,7 +970,13 @@ main() {
     fix_yq_snap_access
 
     if [[ "$CLEANUP_ONLY" == "true" ]]; then
-        run_cleanup all
+        if [[ "$CONFIG_SET" == "true" ]]; then
+            [[ -f "$INSTALLERSOURCE" ]] || { err "Installer YAML missing: $INSTALLERSOURCE"; exit 1; }
+            log "Cleanup limited to the nodes in $INSTALLERSOURCE"
+            run_cleanup config
+        else
+            run_cleanup all
+        fi
         if [[ "$CLEANUP_DECLINED" == "true" ]]; then
             log "Cleanup aborted, nothing removed."
         else

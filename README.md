@@ -37,8 +37,9 @@ Command Line Options
 --verify           Only checks whether the deployed Hammerspace is up and prints its URL
 --wait             Waits up to 45 minutes until Hammerspace is up (after a deployment, or with --verify)
 --remove-config-drives  Only detaches and deletes the config drives of finished nodes (no login)
---cleanup          Removes all Hammerspace VMs, node directories and libvirt pools below the script
-                   directory. Shows everything first and asks; base images are kept
+--cleanup          Removes Hammerspace VMs, node directories and libvirt pools. With --config only the
+                   nodes of that YAML (other deployments stay); without --config everything below the
+                   script directory. Shows everything first and asks; base images are kept
 --help             Displays usage instructions and exits
 
 Examples
@@ -46,6 +47,7 @@ Examples
 ./deploy.sh --config my-cluster.yaml --wait             deploy and wait until all nodes are ONLINE
 ./deploy.sh --config my-cluster.yaml --verify           is the cluster up? prints https://<IP>:8443
 ./deploy.sh --cleanup                                   show and remove everything deployed (no --config needed)
+./deploy.sh --cleanup --config my-standalone.yaml       remove only the nodes of this YAML
 
 Deployment Workflow
 
