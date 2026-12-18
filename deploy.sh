@@ -10,14 +10,14 @@ set -Eeuo pipefail
 #  and Claude (Anthropic)                   #
 #############################################
 
-SCRIPT_VERSION="2026-12-18.4"
+SCRIPT_VERSION="2026-12-18.5"
 
 #############################################
 #                 CONFIG
 #############################################
 
 # Defaults, relative to the script directory. Override with --config / --image.
-INSTALLERSOURCE="installer.yaml"
+INSTALLERSOURCE=""        # --config FILE (required), e.g. examples/installer-standalone.yaml
 HSIMAGE="hammerspace-5.3.1-1242.qcow2"
 CONFIG_DRIVE_IMAGE="config-drive.img"
 MOUNT_POINT="/mnt/configdrive"
@@ -106,10 +106,11 @@ show_help() {
     cat <<EOF
 deploy.sh $SCRIPT_VERSION
 
-Usage: ./deploy.sh [OPTIONS]     (run as root)
+Usage: ./deploy.sh --config FILE [OPTIONS]     (run as root)
 
 Options:
-  --config FILE         Installer YAML (default: $INSTALLERSOURCE next to the script)
+  --config FILE         Installer YAML (required, except for --cleanup and --help);
+                        copied to every node as installer.yaml on its config drive
   --image FILE          Hammerspace qcow2 base image (default: $HSIMAGE next to the script)
   --vnc-password PW     VNC password (default: cluster.password from the YAML, 'none' = no password)
   --uefi                Boot the VMs with UEFI firmware (OVMF, without Secure Boot).
@@ -171,8 +172,7 @@ resolve_paths() {
     BASEDIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
     # Paths given on the command line are relative to the current directory,
     # the defaults are relative to the script directory.
-    if [[ "$CONFIG_SET" == "true" ]]; then INSTALLERSOURCE="$(realpath -m -- "$INSTALLERSOURCE")"
-    else INSTALLERSOURCE="$BASEDIR/$INSTALLERSOURCE"; fi
+    [[ "$CONFIG_SET" == "true" ]] && INSTALLERSOURCE="$(realpath -m -- "$INSTALLERSOURCE")"
     if [[ "$IMAGE_SET" == "true" ]]; then HSIMAGE="$(realpath -m -- "$HSIMAGE")"
     else HSIMAGE="$BASEDIR/$HSIMAGE"; fi
     ROOT_DISK="$(basename "$HSIMAGE" .qcow2).overlay.qcow2"
@@ -347,7 +347,7 @@ check_install_yq() {
 fix_yq_snap_access() {
     local yq_path
     yq_path=$(readlink -f "$(command -v yq)" 2>/dev/null || true)
-    if [[ "$yq_path" == *"/snap/"* ]]; then
+    if [[ "$yq_path" == *"/snap/"*  && -n "$INSTALLERSOURCE" ]]; then
         warn "Snap-based yq detected – limited access outside /mnt and /media."
         local SNAP_LINK_DIR="/var/snap/yq-access"
         mkdir -p "$SNAP_LINK_DIR"
@@ -953,9 +953,15 @@ remove_config_drives() {
 main() {
     parse_args "$@"
     resolve_paths
+    if [[ "$CONFIG_SET" != "true" && "$CLEANUP_ONLY" != "true" ]]; then
+        err "--config FILE is required, e.g.:"
+        err "  $0 --config $BASEDIR/examples/installer-standalone.yaml"
+        err "  $0 --config $BASEDIR/examples/installer-cluster.yaml"
+        exit 1
+    fi
     [[ $EUID -eq 0 ]] || { err "Must run as root"; exit 1; }
     log "deploy.sh $SCRIPT_VERSION"
-    log "config: $INSTALLERSOURCE"
+    log "config: ${INSTALLERSOURCE:-(none)}"
     log "image:  $HSIMAGE"
     log "boot:   $BOOT_MODE"
 
@@ -1019,11 +1025,7 @@ main() {
         log "Total time incl. installation: $(printf "%dm %ds" $((duration/60)) $((duration%60)))"
     else
         log "The installation inside the VMs takes several minutes. Check it later with:"
-        if [[ "$CONFIG_SET" == "true" ]]; then
-            log "  $0 --verify --config $INSTALLERSOURCE"
-        else
-            log "  $0 --verify"
-        fi
+        log "  $0 --verify --config $INSTALLERSOURCE"
         management_ip
         [[ -n "$MGMT_IP" ]] && log "  Web UI / API afterwards: https://$MGMT_IP:$VERIFY_PORT ($MGMT_KIND)"
     fi

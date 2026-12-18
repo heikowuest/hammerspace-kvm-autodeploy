@@ -5,7 +5,10 @@ This script automates the deployment of a Hammerspace cluster (standalone Anvil 
 It validates the environment, prepares per-node data, launches all VMs and can wait until the cluster is up.
 
 Requirements:
-- installer.yaml: definition of the Hammerspace cluster, which sets up the Hammerspace appliance after the VM was started
+- An installer YAML (passed with --config): definition of the Hammerspace cluster. deploy.sh copies it to every
+  node as installer.yaml on a small config drive; the appliance sets itself up from it on first boot.
+  Templates: examples/installer-standalone.yaml (Anvil + DSX) and examples/installer-cluster.yaml
+  (HA Anvil pair with VIP + 2 DSX). Copy one, set your IPs, hostnames and password.
 - Hammerspace qcow2 image (this version tested with 5.3.1-1242 on Rocky Linux 10.3; 5.1 and 5.2 ran with
   the previous version of the script)
 - KVM host with virt-install, a Linux bridge (default br0), yq (mikefarah v4), qemu-img, dosfstools, curl,
@@ -25,7 +28,7 @@ Key Features:
 - Interactive or fully automatic (--force) modes
 
 Command Line Options
---config FILE      Installer YAML (default: installer.yaml next to the script)
+--config FILE      Installer YAML (required, except for --cleanup and --help)
 --image FILE       Hammerspace qcow2 base image (default: HSIMAGE in deploy.sh, next to the script)
 --vnc-password PW  VNC password (default: cluster.password from the YAML, 'none' = no password)
 --uefi             UEFI firmware (OVMF, Secure Boot off) instead of BIOS, see Notes
@@ -39,10 +42,10 @@ Command Line Options
 --help             Displays usage instructions and exits
 
 Examples
-./deploy.sh                                       deploy installer.yaml with the default image
-./deploy.sh --config installer-cluster.yaml --wait   deploy and wait until the cluster is up
-./deploy.sh --verify                              is the cluster up? prints https://<IP>:8443
-./deploy.sh --cleanup                             show and remove everything deployed
+./deploy.sh --config my-standalone.yaml                 deploy with the default image
+./deploy.sh --config my-cluster.yaml --wait             deploy and wait until all nodes are ONLINE
+./deploy.sh --config my-cluster.yaml --verify           is the cluster up? prints https://<IP>:8443
+./deploy.sh --cleanup                                   show and remove everything deployed (no --config needed)
 
 Deployment Workflow
 
