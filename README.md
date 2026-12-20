@@ -15,7 +15,8 @@ Requirements:
 - libvirt: KVM host with virt-install, a Linux bridge (default br0)
 - Proxmox VE 9: a bridge (default vmbr0) and a VM storage (default local-zfs), see "Proxmox VE" below
 - yq from https://github.com/mikefarah/yq (v4; not the Debian/Ubuntu "yq" package, which is a different
-  tool), qemu-img, dosfstools, curl, mtools (for --uefi); dig (bind-utils / dnsutils) for the DNS check
+  tool), qemu-img, dosfstools, mtools (config drive and --uefi), curl; dig (bind-utils / dnsutils) for the
+  DNS check; flock (util-linux)
 - run as root
 
 Key Features:
@@ -44,6 +45,11 @@ Command Line Options
 --cleanup          Removes Hammerspace VMs, node directories and libvirt pools. With --config only the
                    nodes of that YAML (other deployments stay); without --config everything below the
                    script directory. Shows everything first and asks; base images are kept
+--status           Shows the VMs of the YAML (state, VMID, config drive attached), no login
+--dry-run          With a deployment or --cleanup: only shows what would be removed and created
+--json             Prints the result as one JSON object on stdout, log lines go to stderr
+--log-file FILE    Log file of this run (default: logs/<yaml>-<action>-<time>.log, mode 0600)
+--no-log           Writes no log file
 --help             Displays usage instructions and exits
 
 Examples
@@ -52,6 +58,8 @@ Examples
 ./deploy.sh --config my-cluster.yaml --verify           is the cluster up? prints https://<IP>:8443
 ./deploy.sh --cleanup                                   show and remove everything deployed (no --config needed)
 ./deploy.sh --cleanup --config my-standalone.yaml       remove only the nodes of this YAML
+./deploy.sh --config my-cluster.yaml --status --json   state of all nodes as JSON
+./deploy.sh --config my-cluster.yaml --dry-run          what a deployment would remove and create
 ./deploy.sh --config my-standalone.yaml --image /var/lib/vz/import/hammerspace-5.3.1-1242.qcow2 --wait
                                                         on Proxmox VE (image in the import directory)
 
@@ -96,6 +104,21 @@ then "finished" is detected per node from open ports: a Standalone or Primary An
 a Secondary Anvil (passive; SSH on its own IP opens early in the installer, so it is no signal) when the cluster VIP answers,
 a DSX when it serves NFS (port 2049). Nodes that are not finished keep their drive; run the command again later.
 The per-node installer.yaml copies are created with mode 600.
+
+Automation (--json, --dry-run, logs, locks)
+For scripts and tools (e.g. an MCP server) deploy.sh can be driven without prompts:
+- --json prints exactly one JSON object on stdout; all log lines go to stderr. Every object has
+  "ok", "action", "version", "platform", "config" and "log"; errors are {"ok":false,"error":"..."}.
+  Actions: status (nodes with role, IP, VM state, VMID, config drive), check (DNS results per node),
+  deploy with --dry-run (what would be removed and created), deploy (nodes, with --wait also the
+  verify result), verify (URL, nodes from GET /nodes, config drives removed), cleanup, remove-config-drives.
+- --dry-run shows the plan of a deployment or cleanup and changes nothing. With --json, cleanup never
+  asks: preview with --dry-run, then run with --force.
+- Every deploy, cleanup, verify and remove-config-drives run writes a log file (logs/, mode 0600).
+- Runs on the same YAML are mutually exclusive (lock files in .locks/); creating VMs and cleanup without
+  --config also take a host-wide lock. --status, --check and --dry-run take no lock.
+- The config drive is written with mtools (no loop mount), so parallel runs share no mount point.
+- Exit codes: 0 = ok / cluster up, 1 = error or cluster not (yet) complete.
 
 Proxmox VE
 On a Proxmox VE host (qm present, or --platform proxmox) the script uses qm/pvesm instead of virt-install/virsh:

@@ -10,7 +10,7 @@ set -Eeuo pipefail
 #  and Claude (Anthropic)                   #
 #############################################
 
-SCRIPT_VERSION="2026-12-18.7"
+SCRIPT_VERSION="2026-12-20.1"
 
 #############################################
 #                 CONFIG
@@ -20,7 +20,12 @@ SCRIPT_VERSION="2026-12-18.7"
 INSTALLERSOURCE=""        # --config FILE (required), e.g. examples/installer-standalone.yaml
 HSIMAGE="hammerspace-5.3.1-1242.qcow2"
 CONFIG_DRIVE_IMAGE="config-drive.img"
-MOUNT_POINT="/mnt/configdrive"
+LEGACY_MOUNT_POINT="/mnt/configdrive"   # used by versions before 2026-12-20; only cleaned up
+
+# Per-run log files (deploy, cleanup, verify, remove-config-drives) and lock files,
+# relative to the script directory. --log-file FILE / --no-log override the log.
+LOG_DIR="logs"
+LOCK_DIR=".locks"
 
 # Platform: libvirt (virt-install/virsh) or proxmox (qm/pvesm). Default: proxmox if qm exists.
 PLATFORM=""               # --platform libvirt|proxmox
@@ -78,9 +83,17 @@ VERIFY_INTERVAL=30      # seconds between checks
 #              LOGGING / ERROR
 #############################################
 
+# --json: the result goes as one JSON object to stdout, all log lines to stderr.
+JSON_MODE=false
+JSON_DONE=false
+JSON_FD=1               # fd for the JSON result (3 = original stdout after setup_output)
+LAST_ERROR=""
+LOG_FILE=""
+TEE_PID=""
+
 log()  { echo "[INFO] $*"; }
 warn() { echo "[WARN] $*" >&2; }
-err()  { echo "[ERROR] $*" >&2; }
+err()  { echo "[ERROR] $*" >&2; LAST_ERROR="$*"; }
 
 log_cmd() {
     "$@" 2>&1 | while IFS= read -r line; do
@@ -95,26 +108,94 @@ pve_cmd() {
     "$@" 2>&1 | awk '!/^transferred / && NF && !seen[$0]++ {print "[INFO] " $0; fflush()}'
 }
 
-CD_MOUNTED=false
-NODES_ALL_ONLINE=false
-
-release_config_drive() {
-    if [[ "$CD_MOUNTED" == "true" ]]; then
-        umount "$MOUNT_POINT" 2>/dev/null || umount -l "$MOUNT_POINT" 2>/dev/null \
-            || warn "Could not unmount $MOUNT_POINT"
-        CD_MOUNTED=false
-    fi
+# JSON string (quotes, backslashes and control characters escaped)
+jstr() {
+    local s=$1
+    s=${s//\\/\\\\}; s=${s//\"/\\\"}
+    s=${s//$'\n'/\\n}; s=${s//$'\r'/\\r}; s=${s//$'\t'/\\t}
+    printf '"%s"' "$s"
 }
+jbool() { [[ "$1" == "true" ]] && printf true || printf false; }
+jnum()  { [[ "$1" =~ ^[0-9]+$ ]] && printf '%s' "$1" || printf null; }
+
+# $1 = JSON object without the closing brace; adds "log" and closes it
+json_emit() {
+    [[ "$JSON_MODE" == "true" ]] || return 0
+    local log=null
+    [[ -n "$LOG_FILE" ]] && log=$(jstr "$LOG_FILE")
+    printf '%s,"log":%s}\n' "$1" "$log" >&"$JSON_FD"
+    JSON_DONE=true
+}
+
+NODES_ALL_ONLINE=false
+# results collected for --json
+DNS_JSON=(); DNS_FINDINGS=0
+NODES_JSON=(); NODES_STATE=""; NODES_TOTAL=0; VERIFY_STATE=""; VERIFY_URL=""
+CD_REMOVED=(); CD_PENDING=()
 
 on_exit() {
     local rc=$?
-    release_config_drive
     [[ -n "${GRUBENV_TMP:-}" && -d "$GRUBENV_TMP" ]] && rm -rf -- "$GRUBENV_TMP"
+    if [[ "$JSON_MODE" == "true" && "$JSON_DONE" != "true" ]]; then
+        json_emit "{\"ok\":false,\"exit_code\":$rc,\"error\":$(jstr "${LAST_ERROR:-exit code $rc}")"
+    fi
+    if [[ -n "$TEE_PID" ]]; then
+        # let tee write the last lines before the shell prompt returns
+        exec 1>&- 2>&-
+        wait "$TEE_PID" 2>/dev/null || true
+    fi
     exit "$rc"
 }
 
 trap on_exit EXIT
-trap 'err "Command failed (line $LINENO): $BASH_COMMAND"' ERR
+trap '[[ -z "$LAST_ERROR" ]] && LAST_ERROR="Command failed (line $LINENO): $BASH_COMMAND"; echo "[ERROR] Command failed (line $LINENO): $BASH_COMMAND" >&2' ERR
+
+# --json: keep stdout for the JSON result only
+setup_output() {
+    if [[ "$JSON_MODE" == "true" ]]; then
+        exec 3>&1 1>&2
+        JSON_FD=3
+    fi
+}
+
+# Copy all output of this run to a log file (0600). $1 = action
+start_log() {
+    [[ "$NO_LOG" == "true" ]] && return 0
+    local action=$1 name
+    if [[ -z "$LOG_FILE" ]]; then
+        name=$(basename "${INSTALLERSOURCE:-all}"); name=${name%.yaml}; name=${name%.yml}
+        LOG_FILE="$BASEDIR/$LOG_DIR/${name}-${action}-$(date +%Y%m%d-%H%M%S).log"
+    fi
+    (umask 077; mkdir -p "$(dirname "$LOG_FILE")"; : >> "$LOG_FILE")
+    if [[ "$JSON_MODE" == "true" ]]; then
+        exec 1> >(tee -a "$LOG_FILE" >&2) 2>&1
+    else
+        exec 1> >(tee -a "$LOG_FILE") 2>&1
+    fi
+    TEE_PID=$!
+    log "Log: $LOG_FILE"
+}
+
+# Locks below LOCK_DIR. $1 = name, $2 = seconds to wait (0 = fail at once). Held until exit.
+take_lock() {
+    local name=$1 wait=$2 fd
+    (umask 077; mkdir -p "$BASEDIR/$LOCK_DIR")
+    exec {fd}>"$BASEDIR/$LOCK_DIR/$name.lock"
+    if ! flock -w "$wait" "$fd"; then
+        err "Another deploy.sh run holds the lock '$name' – try again when it has finished"
+        exit 1
+    fi
+    LOCK_FDS+=("$fd")
+}
+LOCK_FDS=()
+
+# One run per installer YAML at a time (deploy, cleanup, verify, remove-config-drives)
+lock_config() {
+    local id n
+    id=$(printf '%s' "$INSTALLERSOURCE" | sha1sum | cut -c1-12)
+    n=$(basename "$INSTALLERSOURCE"); n=${n//[^A-Za-z0-9._-]/_}
+    take_lock "config-$n-$id" 0
+}
 
 #############################################
 #              ARGUMENTS
@@ -125,6 +206,8 @@ show_help() {
 deploy.sh $SCRIPT_VERSION
 
 Usage: ./deploy.sh --config FILE [OPTIONS]     (run as root)
+
+Exit codes: 0 = ok / cluster up, 1 = error or cluster not (yet) complete
 
 Options:
   --config FILE         Installer YAML (required, except for --cleanup and --help);
@@ -147,6 +230,15 @@ Options:
   --cleanup             Remove Hammerspace VMs, node directories and libvirt pools (shows
                         everything and asks first). With --config: only the nodes of that
                         YAML; without: everything deployed below the script directory
+  --status              Show the VMs of the YAML (state, VMID, config drive attached), no login
+  --dry-run             With a deployment or --cleanup: only show what would be removed and
+                        created, change nothing (checks still run)
+  --json                Print the result as one JSON object on stdout (log lines go to stderr);
+                        for --status, --check, --verify, --dry-run, --cleanup, --remove-config-drives
+                        and deployments. Errors: {"ok":false,"error":"..."}
+  --log-file FILE       Log file of this run (default: logs/<yaml>-<action>-<time>.log next to
+                        the script, mode 0600; written for deploy, cleanup, verify, remove-config-drives)
+  --no-log              Write no log file
   --help                Show this help message and exit
 
 libvirt: the node disks are qcow2 overlays on the base image: keep the base image unchanged
@@ -154,6 +246,8 @@ and in place as long as a VM deployed from it exists.
 Proxmox: the base image is imported once into a template VM (hs-tmpl-<image>, VMID from
 $PVE_TEMPLATE_VMID) on $PVE_STORAGE; nodes are linked clones (VMIDs from $PVE_VMID_START) on $PVE_BRIDGE.
 --cleanup keeps the template; remove it with 'qm destroy <VMID>' once no clone is left.
+Runs on the same YAML are mutually exclusive (lock in /); --status, --check and --dry-run
+take no lock.
 EOF
     exit 0
 }
@@ -167,6 +261,9 @@ parse_args() {
     REMOVE_CD_ONLY=false
     CONFIG_SET=false
     IMAGE_SET=false
+    STATUS_ONLY=false
+    DRY_RUN=false
+    NO_LOG=false
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --help|-h)       show_help ;;
@@ -177,6 +274,13 @@ parse_args() {
             --verify)        VERIFY_ONLY=true ;;
             --wait)          WAIT=true ;;
             --remove-config-drives) REMOVE_CD_ONLY=true ;;
+            --status)        STATUS_ONLY=true ;;
+            --dry-run)       DRY_RUN=true ;;
+            --json)          JSON_MODE=true ;;
+            --no-log)        NO_LOG=true ;;
+            --log-file)      [[ $# -ge 2 ]] || { err "--log-file needs a file"; exit 1; }
+                             LOG_FILE="$2"; shift ;;
+            --log-file=*)    LOG_FILE="${1#*=}" ;;
             --config)        [[ $# -ge 2 ]] || { err "--config needs a file"; exit 1; }
                              INSTALLERSOURCE="$2"; CONFIG_SET=true; shift ;;
             --config=*)      INSTALLERSOURCE="${1#*=}"; CONFIG_SET=true ;;
@@ -200,6 +304,7 @@ resolve_paths() {
     # Paths given on the command line are relative to the current directory,
     # the defaults are relative to the script directory.
     [[ "$CONFIG_SET" == "true" ]] && INSTALLERSOURCE="$(realpath -m -- "$INSTALLERSOURCE")"
+    [[ -n "$LOG_FILE" ]] && LOG_FILE="$(realpath -m -- "$LOG_FILE")"
     if [[ "$IMAGE_SET" == "true" ]]; then HSIMAGE="$(realpath -m -- "$HSIMAGE")"
     else HSIMAGE="$BASEDIR/$HSIMAGE"; fi
     ROOT_DISK="$(basename "$HSIMAGE" .qcow2).overlay.qcow2"
@@ -276,7 +381,7 @@ check_kvm() {
     if virsh net-info "$KVMBRIDGE" >/dev/null 2>&1; then
         log "Found Bridge: $KVMBRIDGE"
         virsh net-info "$KVMBRIDGE" | while IFS= read -r l; do log "$l"; done
-    elif [[ "$CHECK_ONLY" == "true" ]]; then
+    elif [[ "$CHECK_ONLY" == "true" || "$DRY_RUN" == "true" ]]; then
         warn "KVM network '$KVMBRIDGE' does not exist yet (the deployment creates it)"
     else
         log "Creating KVM network '$KVMBRIDGE' linked to '$LINUXBRIDGE'..."
@@ -317,7 +422,7 @@ check_stp_settings() {
 
     if [[ "$stp_status" =~ ^(yes|true|on)$ ]]; then
         warn "STP is enabled – may delay VM networking."
-        if [[ "$FORCE" == "true" || "$CHECK_ONLY" == "true" ]]; then
+        if [[ "$FORCE" == "true" || "$CHECK_ONLY" == "true" || "$DRY_RUN" == "true" || "$JSON_MODE" == "true" ]]; then
             log "Continuing."
             return
         fi
@@ -346,42 +451,45 @@ check_firewall() {
 # Compares hostname/IP from the YAML with DNS (A and PTR). Information only, never aborts.
 check_dns() {
     log "Checking DNS for the nodes in $(basename "$INSTALLERSOURCE") (information only)..."
+    DNS_JSON=(); DNS_FINDINGS=0
     if ! command -v dig >/dev/null 2>&1; then
         warn "dig not found (package bind-utils / dnsutils) – DNS check skipped"
         return 0
     fi
-    local domain nid host ip fqdn a ptr findings=0 ok
+    local domain nid host ip fqdn a ptr ok f fj
+    local -a fnd
     domain=$(yq '.cluster.domainname // ""' "$INSTALLERSOURCE")
     mapfile -t NODE_IDS < <(node_ids)
     for nid in "${NODE_IDS[@]}"; do
         host=$(node_hostname "$nid")
         ip=$(node_ip "$nid")
         fqdn="${host}${domain:+.$domain}"
+        fnd=(); a=""; ptr=""
         if [[ -z "$ip" ]]; then
-            warn "  $fqdn: no static IP in the YAML – DNS check skipped"
-            continue
-        fi
-        a=$(dig +short +time=2 +tries=1 A "$fqdn" 2>/dev/null | grep -E '^[0-9]+(\.[0-9]+){3}$' | paste -sd, - || true)
-        ptr=$(dig +short +time=2 +tries=1 -x "$ip" 2>/dev/null | sed 's/\.$//' | paste -sd, - || true)
-        ok=true
-        if [[ -z "$a" ]]; then
-            warn "  $fqdn: no A record (YAML: $ip)"; ok=false
-        elif [[ ",$a," != *",$ip,"* ]]; then
-            warn "  $fqdn: A record is $a, YAML has $ip"; ok=false
-        fi
-        if [[ -z "$ptr" ]]; then
-            warn "  $ip: no PTR record (expected $fqdn)"; ok=false
-        elif [[ ",${ptr,,}," != *",${fqdn,,},"* ]]; then
-            warn "  $ip: PTR is $ptr, expected $fqdn"; ok=false
-        fi
-        if ! vm_exists "$host" && ping -c1 -W1 "$ip" >/dev/null 2>&1; then
-            warn "  $ip answers ping, but VM $host does not exist – address may be in use"; ok=false
-        fi
-        if [[ "$ok" == "true" ]]; then
-            log "  OK  $fqdn  A=$a  PTR=$ptr"
+            fnd+=("no static IP in the YAML – DNS check skipped")
         else
-            findings=$((findings + 1))
+            a=$(dig +short +time=2 +tries=1 A "$fqdn" 2>/dev/null | grep -E '^[0-9]+(\.[0-9]+){3}$' | paste -sd, - || true)
+            ptr=$(dig +short +time=2 +tries=1 -x "$ip" 2>/dev/null | sed 's/\.$//' | paste -sd, - || true)
+            if [[ -z "$a" ]]; then
+                fnd+=("$fqdn: no A record (YAML: $ip)")
+            elif [[ ",$a," != *",$ip,"* ]]; then
+                fnd+=("$fqdn: A record is $a, YAML has $ip")
+            fi
+            if [[ -z "$ptr" ]]; then
+                fnd+=("$ip: no PTR record (expected $fqdn)")
+            elif [[ ",${ptr,,}," != *",${fqdn,,},"* ]]; then
+                fnd+=("$ip: PTR is $ptr, expected $fqdn")
+            fi
+            if ! vm_exists "$host" && ping -c1 -W1 "$ip" >/dev/null 2>&1; then
+                fnd+=("$ip answers ping, but VM $host does not exist – address may be in use")
+            fi
         fi
+        fj=""
+        for f in "${fnd[@]}"; do warn "  $f"; fj+="${fj:+,}$(jstr "$f")"; done
+        ok=true
+        if [[ ${#fnd[@]} -gt 0 ]]; then ok=false; DNS_FINDINGS=$((DNS_FINDINGS + 1))
+        else log "  OK  $fqdn  A=$a  PTR=$ptr"; fi
+        DNS_JSON+=("{\"node\":$(jstr "$host"),\"fqdn\":$(jstr "$fqdn"),\"ip\":$(jstr "$ip"),\"a\":$(jstr "$a"),\"ptr\":$(jstr "$ptr"),\"ok\":$ok,\"findings\":[$fj]}")
     done
     local cip
     while IFS= read -r cip; do
@@ -390,8 +498,8 @@ check_dns() {
         ptr=$(dig +short +time=2 +tries=1 -x "$cip" 2>/dev/null | sed 's/\.$//' | paste -sd, - || true)
         log "  cluster IP $cip  PTR=${ptr:-none}"
     done < <(yq '.cluster.metadata.ips // [] | .[]' "$INSTALLERSOURCE")
-    if [[ $findings -gt 0 ]]; then
-        warn "DNS check: $findings node(s) with findings – continuing anyway"
+    if [[ $DNS_FINDINGS -gt 0 ]]; then
+        warn "DNS check: $DNS_FINDINGS node(s) with findings – continuing anyway"
     else
         log "DNS check passed"
     fi
@@ -530,7 +638,7 @@ run_cleanup() {
     local mode=$1 d p dir f stale_mount=false
     CLEANUP_DECLINED=false
     collect_cleanup_targets "$mode"
-    mountpoint -q "$MOUNT_POINT" 2>/dev/null && stale_mount=true
+    mountpoint -q "$LEGACY_MOUNT_POINT" 2>/dev/null && stale_mount=true
 
     if [[ ${#CL_DOMS[@]} -eq 0 && ${#CL_POOLS[@]} -eq 0 && ${#CL_DIRS[@]} -eq 0 && "$stale_mount" == "false" ]]; then
         log "Nothing to clean up."
@@ -549,7 +657,7 @@ run_cleanup() {
     fi
     for p in "${CL_POOLS[@]}"; do log "  pool  $p ($(pool_path "$p"))"; done
     for dir in "${CL_DIRS[@]}"; do log "  dir   $dir ($(du -sh "$dir" 2>/dev/null | cut -f1))"; done
-    [[ "$stale_mount" == "true" ]] && log "  mount $MOUNT_POINT (left over)"
+    [[ "$stale_mount" == "true" ]] && log "  mount $LEGACY_MOUNT_POINT (left over)"
     if [[ "$mode" == "all" ]]; then
         for f in "$BASEDIR"/*.qcow2; do
             [[ -f "$f" ]] && log "  keep  $(basename "$f") (base image)"
@@ -559,6 +667,9 @@ run_cleanup() {
 
     local confirm
     if [[ "$FORCE" == "true" ]]; then confirm="y"
+    elif [[ "$JSON_MODE" == "true" ]]; then
+        err "Nothing removed: --json cannot ask – preview with --dry-run, then run again with --force"
+        confirm="n"
     else read -rp "[PROMPT] Remove all of this? (y/N): " confirm; fi
     if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
         CLEANUP_DECLINED=true
@@ -606,7 +717,7 @@ run_cleanup() {
         rm -rf -- "$dir" && log "Removed directory $dir"
     done
     if [[ "$stale_mount" == "true" ]]; then
-        umount "$MOUNT_POINT" && log "Unmounted $MOUNT_POINT"
+        umount "$LEGACY_MOUNT_POINT" && log "Unmounted $LEGACY_MOUNT_POINT"
     fi
     return 0
 }
@@ -635,10 +746,11 @@ pve_free_vmid() {
     echo "$id"
 }
 
+pve_template_name() { local b; b=$(basename "$HSIMAGE" .qcow2); echo "hs-tmpl-${b//[^A-Za-z0-9.-]/-}"; }
+
 pve_ensure_template() {
-    local name id b
-    b=$(basename "$HSIMAGE" .qcow2)
-    name="hs-tmpl-${b//[^A-Za-z0-9.-]/-}"
+    local name id
+    name=$(pve_template_name)
     id=$(pve_vmid "$name")
     if [[ -n "$id" ]]; then
         [[ "$(qm config "$id" 2>/dev/null)" == *$'\ntemplate: 1'* ]] \
@@ -773,11 +885,13 @@ fix_uefi_grubenv() {
     fi
 }
 
+# Config drive: 16 MiB FAT image with /COPY_TO_HAMMERSPACE and /etc/installer.yaml.
+# Written with mtools, without a loop mount: parallel runs share no mount point.
 deploy_config_drive() {
-    if mountpoint -q "$MOUNT_POINT" 2>/dev/null; then
-        warn "$MOUNT_POINT is still mounted from an earlier run – unmounting"
-        umount "$MOUNT_POINT"
-    fi
+    local empty
+    command -v mcopy >/dev/null 2>&1 && command -v mmd >/dev/null 2>&1 \
+        || { err "mtools missing (mcopy/mmd) – install it: dnf install mtools / apt install mtools"; exit 1; }
+    empty=$(mktemp)
     mapfile -t NODE_IDS < <(node_ids)
     for nid in "${NODE_IDS[@]}"; do
         HOSTNAME=$(node_hostname "$nid")
@@ -786,16 +900,13 @@ deploy_config_drive() {
         rm -f -- "$IMAGE_PATH"
         truncate -s 16M "$IMAGE_PATH"
         chmod 644 "$IMAGE_PATH"
-        log_cmd mkfs.vfat -F 32 "$IMAGE_PATH"
-        mkdir -p "$MOUNT_POINT"
-        mount -o loop "$IMAGE_PATH" "$MOUNT_POINT"
-        CD_MOUNTED=true
-        mkdir -p "$MOUNT_POINT/etc"
-        touch "$MOUNT_POINT/COPY_TO_HAMMERSPACE"
-        cp "$DIR/installer.yaml" "$MOUNT_POINT/etc/"
-        release_config_drive
+        mkfs.vfat -F 32 "$IMAGE_PATH" >/dev/null 2>&1 || { err "mkfs.vfat failed for $IMAGE_PATH"; exit 1; }
+        mmd -i "$IMAGE_PATH" ::/etc
+        mcopy -n -i "$IMAGE_PATH" "$empty" ::/COPY_TO_HAMMERSPACE
+        mcopy -n -i "$IMAGE_PATH" "$DIR/installer.yaml" ::/etc/installer.yaml
         log "Created config drive for $HOSTNAME"
     done
+    rm -f -- "$empty"
 }
 
 vnc_graphics() {
@@ -1018,7 +1129,7 @@ cluster_nodes_check() {
     rm -f -- "$cfg"
     code=${resp##*$'\n'}
     body=${resp%$'\n'*}
-    NODES_TABLE=""; NODES_TOTAL=0
+    NODES_TABLE=""; NODES_TOTAL=0; NODES_JSON=()
     if [[ "$code" != "200" ]]; then
         NODES_STATE="GET /nodes: HTTP ${code:-000}"; return 2
     fi
@@ -1033,9 +1144,11 @@ cluster_nodes_check() {
         line=$(printf '%s\n' "$list" | awk -F'|' -v h="$host" '$1 == h || index($1, h ".") == 1' | head -1)
         if [[ -z "$line" ]]; then
             NODES_TABLE+=$(printf '%-14s %-7s %-10s %-10s %-14s %s' "$host" "-" "-" "-" "-" "NOT IN CLUSTER")$'\n'
+            NODES_JSON+=("{\"name\":$(jstr "$host"),\"in_cluster\":false,\"online\":false}")
             missing=$((missing + 1)); continue
         fi
         IFS='|' read -r name type mode state ver <<< "$line"
+        NODES_JSON+=("{\"name\":$(jstr "$host"),\"in_cluster\":true,\"type\":$(jstr "$type"),\"mode\":$(jstr "$mode"),\"state\":$(jstr "$state"),\"version\":$(jstr "$ver"),\"online\":$( [[ "$mode" == "ONLINE" ]] && echo true || echo false)}")
         if [[ "$mode" == "ONLINE" ]]; then
             NODES_TABLE+=$(printf '%-14s %-7s %-10s %-10s %-14s %s' "$host" "$type" "$mode" "$state" "${ver:--}" "ok")$'\n'
         else
@@ -1076,6 +1189,7 @@ verify_cluster() {
                 continue
             fi
             log "Hammerspace is $VERIFY_STATE"
+            VERIFY_URL="https://$ip:$VERIFY_PORT"
             log "  Web UI / API: https://$ip:$VERIFY_PORT   (user: $VERIFY_USER)"
             if [[ $nrc -eq 2 ]]; then
                 warn "Node list not available ($NODES_STATE) – only ping checked"
@@ -1172,12 +1286,14 @@ remove_config_drives() {
                 qm set "$vm" --delete "$target" >/dev/null
                 if [[ $'\n'"$(qm config "$vm" --current)" == *$'\n'"$target: "* ]]; then
                     warn "  $host: config drive ($target) could not be hot-unplugged – removed at the next VM stop"
+                    CD_PENDING+=("$host")
                     continue
                 fi
                 unused=$(qm config "$vm" | awk -v v="$vol" '$1 ~ /^unused[0-9]+:$/ && $2 == v {sub(/:$/, "", $1); print $1}')
                 [[ -n "$unused" ]] && qm set "$vm" --delete "$unused" >/dev/null
                 rm -f -- "$img"
                 log "  $host: config drive ($target, $vol) detached and deleted"
+                CD_REMOVED+=("$host")
                 continue
             fi
             state=$(virsh domstate "$vm" 2>/dev/null || true)
@@ -1188,6 +1304,7 @@ remove_config_drives() {
             fi
             rm -f -- "$img"
             log "  $host: config drive ($target) detached and deleted"
+            CD_REMOVED+=("$host")
         done
         [[ $pending -eq 0 ]] && return 0
         if [[ "$wait" != "true" ]]; then
@@ -1204,11 +1321,139 @@ remove_config_drives() {
 }
 
 #############################################
+#            STATUS / PLAN / JSON
+#############################################
+
+jarr() { local o="" x; for x in "$@"; do o+="${o:+,}$(jstr "$x")"; done; printf '[%s]' "$o"; }
+
+# Sets N_ROLE (anvil|dsx), N_HA, N_VCPUS, N_MEM (MiB), N_DATA (GiB) for node id $1
+node_size() {
+    N_HA=$(yq -r ".nodes[\"$1\"].ha_mode" "$INSTALLERSOURCE" 2>/dev/null || echo "null")
+    if [[ "$N_HA" != "null" ]]; then
+        N_ROLE=anvil; N_VCPUS=$ANVIL_VM_VCPUS; N_MEM=$ANVIL_VM_MEMORY; N_DATA=$ANVIL_VM_DISK_DATA_SIZE
+    else
+        N_ROLE=dsx; N_HA=""; N_VCPUS=$DSX_VM_VCPUS; N_MEM=$DSX_VM_MEMORY; N_DATA=$DSX_VM_DISK_DATA_SIZE
+    fi
+}
+
+# Sets N_EXISTS, N_STATE, N_VMID, N_CD (config drive attached) for host $1
+node_vm_state() {
+    local host=$1 img
+    N_EXISTS=false; N_STATE=""; N_VMID=""; N_CD=false
+    if is_pve; then
+        N_VMID=$(pve_vmid "$host")
+        [[ -z "$N_VMID" ]] && return 0
+        N_EXISTS=true
+        N_STATE=$(qm status "$N_VMID" 2>/dev/null | awk '{print $2}')
+        [[ "$(qm config "$N_VMID" 2>/dev/null | awk -v s="$PVE_CD_SLOT:" '$1 == s && /size=16M/')" ]] && N_CD=true
+    else
+        virsh dominfo "$host" >/dev/null 2>&1 || return 0
+        N_EXISTS=true
+        N_STATE=$(virsh domstate "$host" 2>/dev/null | head -1)
+        img="$(node_dir "$host")/$CONFIG_DRIVE_IMAGE"
+        [[ "$(virsh domblklist "$host" 2>/dev/null | awk -v p="$img" '$2 == p')" ]] && N_CD=true
+    fi
+    return 0
+}
+
+# --status: VMs of the YAML, no login. Sets STATUS_JSON.
+show_status() {
+    local nid host ip line
+    STATUS_JSON=()
+    log "Nodes in $(basename "$INSTALLERSOURCE") on $PLATFORM:"
+    log "$(printf '  %-16s %-6s %-15s %-10s %-6s %s' NODE ROLE IP STATE VMID CONFIG-DRIVE)"
+    mapfile -t NODE_IDS < <(node_ids)
+    for nid in "${NODE_IDS[@]}"; do
+        host=$(node_hostname "$nid")
+        ip=$(node_ip "$nid")
+        node_size "$nid"
+        node_vm_state "$host"
+        log "$(printf '  %-16s %-6s %-15s %-10s %-6s %s' "$host" "$N_ROLE" "${ip:--}" \
+            "$([[ "$N_EXISTS" == "true" ]] && echo "${N_STATE:-?}" || echo "no VM")" "${N_VMID:--}" \
+            "$([[ "$N_CD" == "true" ]] && echo attached || echo -)")"
+        STATUS_JSON+=("{\"name\":$(jstr "$host"),\"role\":$(jstr "$N_ROLE"),\"ha_mode\":$(jstr "$N_HA"),\"ip\":$(jstr "$ip"),\"vm\":$(jbool "$N_EXISTS"),\"state\":$(jstr "$N_STATE"),\"vmid\":$(jnum "$N_VMID"),\"config_drive\":$(jbool "$N_CD")}")
+    done
+    management_ip
+    [[ -n "$MGMT_IP" ]] && log "Management: https://$MGMT_IP:$VERIFY_PORT ($MGMT_KIND)"
+}
+
+# Base image / Proxmox template as JSON object
+image_json() {
+    local o="{\"path\":$(jstr "$HSIMAGE"),\"exists\":$([[ -f "$HSIMAGE" ]] && echo true || echo false)"
+    if is_pve; then
+        local tn tid
+        tn=$(pve_template_name); tid=$(pve_vmid "$tn")
+        o+=",\"template\":$(jstr "$tn"),\"template_vmid\":$(jnum "$tid")"
+    fi
+    printf '%s}' "$o"
+}
+
+cleanup_targets_json() {
+    printf '{"vms":%s,"dirs":%s,"pools":%s,"kept_templates":%s}' \
+        "$(jarr "${CL_DOMS[@]}")" "$(jarr "${CL_DIRS[@]}")" "$(jarr "${CL_POOLS[@]}")" "$(jarr "${CL_TEMPLATES[@]}")"
+}
+
+show_cleanup_targets() {
+    local d
+    if [[ ${#CL_DOMS[@]} -eq 0 && ${#CL_DIRS[@]} -eq 0 && ${#CL_POOLS[@]} -eq 0 ]]; then
+        log "  nothing to remove"
+    fi
+    for d in "${CL_DOMS[@]}";  do log "  remove VM    $d"; done
+    for d in "${CL_POOLS[@]}"; do log "  remove pool  $d"; done
+    for d in "${CL_DIRS[@]}";  do log "  remove dir   $d"; done
+    for d in "${CL_TEMPLATES[@]}"; do log "  keep template $d"; done
+}
+
+# --dry-run of a deployment: what would be removed and created. Sets PLAN_JSON.
+show_plan() {
+    local nid host ip create="" tn tid
+    collect_cleanup_targets config
+    log "Plan (dry run, nothing changed):"
+    show_cleanup_targets
+    if is_pve; then
+        tn=$(pve_template_name); tid=$(pve_vmid "$tn")
+        if [[ -n "$tid" ]]; then log "  use template $tn (VMID $tid)"
+        else log "  import $(basename "$HSIMAGE") into a new template $tn"; fi
+    else
+        log "  qcow2 overlays on $HSIMAGE"
+    fi
+    [[ -f "$HSIMAGE" || -n "${tid:-}" ]] || warn "  base image $HSIMAGE does not exist"
+    mapfile -t NODE_IDS < <(node_ids)
+    for nid in "${NODE_IDS[@]}"; do
+        host=$(node_hostname "$nid")
+        ip=$(node_ip "$nid")
+        node_size "$nid"
+        log "$(printf '  create %-16s %-6s %-15s %2s vCPU %6s MiB  data %4sG  %s' "$host" "$N_ROLE" "${ip:--}" \
+            "$N_VCPUS" "$N_MEM" "$N_DATA" "$BOOT_MODE")"
+        create+="${create:+,}{\"name\":$(jstr "$host"),\"role\":$(jstr "$N_ROLE"),\"ha_mode\":$(jstr "$N_HA"),\"ip\":$(jstr "$ip"),\"vcpus\":$N_VCPUS,\"memory_mib\":$N_MEM,\"data_gib\":$N_DATA}"
+    done
+    PLAN_JSON="\"remove\":$(cleanup_targets_json),\"create\":[$create],\"firmware\":$(jstr "$BOOT_MODE"),\"image\":$(image_json)"
+}
+
+verify_json_fields() {   # $1 = return code of verify_cluster
+    local url=$VERIFY_URL
+    if [[ -z "$url" ]]; then
+        management_ip
+        [[ -n "$MGMT_IP" ]] && url="https://$MGMT_IP:$VERIFY_PORT"
+    fi
+    printf '"cluster_ok":%s,"state":%s,"url":%s,"nodes_state":%s,"nodes":[%s],"config_drives_removed":%s,"config_drives_pending":%s' \
+        "$([[ $1 -eq 0 ]] && echo true || echo false)" "$(jstr "$VERIFY_STATE")" "$(jstr "$url")" \
+        "$(jstr "$NODES_STATE")" "$(IFS=,; echo "${NODES_JSON[*]}")" \
+        "$(jarr "${CD_REMOVED[@]}")" "$(jarr "${CD_PENDING[@]}")"
+}
+
+json_head() {   # $1 = action, $2 = ok (true|false)
+    printf '{"ok":%s,"action":%s,"version":%s,"platform":%s,"config":%s' "$2" "$(jstr "$1")" \
+        "$(jstr "$SCRIPT_VERSION")" "$(jstr "$PLATFORM")" "$(jstr "$INSTALLERSOURCE")"
+}
+
+#############################################
 #                   MAIN
 #############################################
 
 main() {
     parse_args "$@"
+    setup_output
     resolve_paths
     select_platform
     if [[ "$CONFIG_SET" != "true" && "$CLEANUP_ONLY" != "true" ]]; then
@@ -1228,37 +1473,70 @@ main() {
     fix_yq_snap_access
 
     if [[ "$CLEANUP_ONLY" == "true" ]]; then
+        local scope=all
         if [[ "$CONFIG_SET" == "true" ]]; then
             [[ -f "$INSTALLERSOURCE" ]] || { err "Installer YAML missing: $INSTALLERSOURCE"; exit 1; }
+            scope=config
             log "Cleanup limited to the nodes in $INSTALLERSOURCE"
-            run_cleanup config
-        else
-            run_cleanup all
         fi
+        if [[ "$DRY_RUN" == "true" ]]; then
+            collect_cleanup_targets "$scope"
+            log "Cleanup plan (dry run, nothing changed):"
+            show_cleanup_targets
+            json_emit "$(json_head cleanup true),\"scope\":\"$scope\",\"dry_run\":true,\"would_remove\":$(cleanup_targets_json)"
+            exit 0
+        fi
+        [[ "$scope" == "config" ]] && lock_config
+        take_lock global 900
+        start_log cleanup
+        run_cleanup "$scope"
         if [[ "$CLEANUP_DECLINED" == "true" ]]; then
             log "Cleanup aborted, nothing removed."
+            json_emit "$(json_head cleanup false),\"scope\":\"$scope\",\"dry_run\":false,\"error\":$(jstr "${LAST_ERROR:-declined}"),\"would_remove\":$(cleanup_targets_json)"
+            [[ "$JSON_MODE" == "true" ]] && exit 1
         else
             log "Cleanup completed (no deployment executed)."
+            json_emit "$(json_head cleanup true),\"scope\":\"$scope\",\"dry_run\":false,\"removed\":$(cleanup_targets_json)"
         fi
         exit 0
     fi
 
     [[ -f "$INSTALLERSOURCE" ]] || { err "Installer YAML missing: $INSTALLERSOURCE"; exit 1; }
 
+    if [[ "$STATUS_ONLY" == "true" ]]; then
+        show_status
+        json_emit "$(json_head status true),\"image\":$(image_json),\"management\":$(jstr "${MGMT_IP:+https://$MGMT_IP:$VERIFY_PORT}"),\"nodes\":[$(IFS=,; echo "${STATUS_JSON[*]}")]"
+        exit 0
+    fi
+
     if [[ "$REMOVE_CD_ONLY" == "true" ]]; then
         local rrc=0
+        lock_config
+        start_log remove-config-drives
         remove_config_drives "$WAIT" || rrc=$?
+        show_status >/dev/null
+        json_emit "$(json_head remove-config-drives "$([[ $rrc -eq 0 ]] && echo true || echo false)"),\"config_drives_removed\":$(jarr "${CD_REMOVED[@]}"),\"config_drives_pending\":$(jarr "${CD_PENDING[@]}"),\"nodes\":[$(IFS=,; echo "${STATUS_JSON[*]}")]"
         exit "$rrc"
     fi
 
     if [[ "$VERIFY_ONLY" == "true" ]]; then
-        local vrc=0
+        local vrc=0 crc=0
+        lock_config
+        start_log verify
         verify_cluster "$WAIT" || vrc=$?
-        [[ $vrc -eq 0 ]] && { remove_config_drives "$WAIT" || vrc=$?; }
-        exit "$vrc"
+        [[ $vrc -eq 0 ]] && { remove_config_drives "$WAIT" || crc=$?; }
+        json_emit "$(json_head verify "$([[ $vrc -eq 0 && $crc -eq 0 ]] && echo true || echo false)"),$(verify_json_fields "$vrc")"
+        [[ $vrc -ne 0 ]] && exit "$vrc"
+        exit "$crc"
     fi
 
-    [[ -f "$HSIMAGE" ]] || { err "HS image missing: $HSIMAGE"; exit 1; }
+    if [[ "$DRY_RUN" != "true" && "$CHECK_ONLY" != "true" ]]; then
+        if ! is_pve || [[ -z "$(pve_vmid "$(pve_template_name)")" ]]; then
+            [[ -f "$HSIMAGE" ]] || { err "HS image missing: $HSIMAGE"; exit 1; }
+        fi
+        lock_config
+        start_log deploy
+    fi
 
     local start_time
     start_time=$(date +%s)
@@ -1268,15 +1546,24 @@ main() {
     check_dns
     if [[ "$CHECK_ONLY" == "true" ]]; then
         log "Checks completed (--check, no deployment executed)."
+        json_emit "$(json_head check true),\"dns_findings\":$DNS_FINDINGS,\"dns\":[$(IFS=,; echo "${DNS_JSON[*]}")],\"image\":$(image_json)"
+        exit 0
+    fi
+    if [[ "$DRY_RUN" == "true" ]]; then
+        show_plan
+        json_emit "$(json_head deploy true),\"dry_run\":true,$PLAN_JSON,\"dns_findings\":$DNS_FINDINGS,\"dns\":[$(IFS=,; echo "${DNS_JSON[*]}")]"
         exit 0
     fi
 
     run_cleanup config
     [[ "$CLEANUP_DECLINED" == "true" ]] && { err "Cleanup aborted."; exit 1; }
     deploy_configs
+    # VMIDs / template import / clones: one run at a time on this host
+    take_lock global 900
     create_root_disks
     deploy_config_drive
     deploy_vms
+    flock -u "${LOCK_FDS[-1]}"
     if is_pve; then
         qm list | while IFS= read -r l; do log "$l"; done
     else
@@ -1286,10 +1573,10 @@ main() {
     local duration=$(( $(date +%s) - start_time ))
     log "Total deployment time: ${duration}s ($(printf "%dm %ds" $((duration/60)) $((duration%60))))"
 
-    local vrc=0
+    local vrc=0 crc=0
     if [[ "$WAIT" == "true" ]]; then
         verify_cluster true || vrc=$?
-        [[ $vrc -eq 0 ]] && { remove_config_drives true || vrc=$?; }
+        [[ $vrc -eq 0 ]] && { remove_config_drives true || crc=$?; }
         duration=$(( $(date +%s) - start_time ))
         log "Total time incl. installation: $(printf "%dm %ds" $((duration/60)) $((duration%60)))"
     else
@@ -1298,7 +1585,12 @@ main() {
         management_ip
         [[ -n "$MGMT_IP" ]] && log "  Web UI / API afterwards: https://$MGMT_IP:$VERIFY_PORT ($MGMT_KIND)"
     fi
-    exit "$vrc"
+    show_status >/dev/null
+    local vj=""
+    [[ "$WAIT" == "true" ]] && vj=",\"verify\":{$(verify_json_fields "$vrc")}"
+    json_emit "$(json_head deploy "$([[ $vrc -eq 0 && $crc -eq 0 ]] && echo true || echo false)"),\"dry_run\":false,\"waited\":$(jbool "$WAIT"),\"duration_s\":$(( $(date +%s) - start_time )),\"nodes\":[$(IFS=,; echo "${STATUS_JSON[*]}")]$vj"
+    [[ $vrc -ne 0 ]] && exit "$vrc"
+    exit "$crc"
 }
 
 main "$@"
