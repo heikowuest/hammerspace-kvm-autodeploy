@@ -10,7 +10,7 @@ set -Eeuo pipefail
 #  and Claude (Anthropic)                   #
 #############################################
 
-SCRIPT_VERSION="2026-12-20.1"
+SCRIPT_VERSION="2026-12-21.1"
 
 #############################################
 #                 CONFIG
@@ -246,8 +246,8 @@ and in place as long as a VM deployed from it exists.
 Proxmox: the base image is imported once into a template VM (hs-tmpl-<image>, VMID from
 $PVE_TEMPLATE_VMID) on $PVE_STORAGE; nodes are linked clones (VMIDs from $PVE_VMID_START) on $PVE_BRIDGE.
 --cleanup keeps the template; remove it with 'qm destroy <VMID>' once no clone is left.
-Runs on the same YAML are mutually exclusive (lock in /); --status, --check and --dry-run
-take no lock.
+Runs on the same YAML are mutually exclusive (lock file in $LOCK_DIR/ next to the script);
+--status, --check and --dry-run take no lock.
 EOF
     exit 0
 }
