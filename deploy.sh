@@ -10,7 +10,7 @@ set -Eeuo pipefail
 #  and Claude (Anthropic)                   #
 #############################################
 
-SCRIPT_VERSION="2026-12-21.1"
+SCRIPT_VERSION="2026-12-22.1"
 
 #############################################
 #                 CONFIG
@@ -188,6 +188,12 @@ take_lock() {
     LOCK_FDS+=("$fd")
 }
 LOCK_FDS=()
+
+# Run a command without the lock fds: daemons it starts (QEMU via qm start) must not keep the locks
+without_locks() {
+    local f
+    ( for f in "${LOCK_FDS[@]}"; do exec {f}>&-; done; "$@" )
+}
 
 # One run per installer YAML at a time (deploy, cleanup, verify, remove-config-drives)
 lock_config() {
@@ -690,9 +696,9 @@ run_cleanup() {
             log_cmd qm destroy "$id" --purge 1 --destroy-unreferenced-disks 1
             log "Destroyed VM $d ($id)"
         done
-        CL_DOMS=()
     fi
-    for d in "${CL_DOMS[@]}"; do
+    # libvirt VMs (on Proxmox they are gone already; CL_DOMS stays for the JSON result)
+    is_pve || for d in "${CL_DOMS[@]}"; do
         if [[ "$(virsh domstate "$d" 2>/dev/null)" == "running" ]]; then
             log "Destroying $d..."
             log_cmd virsh destroy "$d"
@@ -962,7 +968,7 @@ pve_deploy_vms() {
             --tags "$PVE_TAG" \
             --description "Hammerspace node $host from $(basename "$INSTALLERSOURCE") (deploy.sh)"
         rm -f -- "$dir/$CONFIG_DRIVE_IMAGE"
-        pve_cmd qm start "$id"
+        pve_cmd without_locks qm start "$id"
     done
 }
 
