@@ -34,6 +34,8 @@ Key Features:
 Command Line Options
 --config FILE      Installer YAML (required, except for --cleanup and --help)
 --image FILE       Hammerspace qcow2 base image (default: HSIMAGE in deploy.sh, next to the script)
+--size NAME        CPUs and memory per node: minimal, standard (default) or recommended, see "VM sizes"
+--no-memory-check  Deploys even if the memory of all running VMs would not fit on the host
 --anvil-data-size N  Size of the Anvil data disk in GiB (default: 100)
 --dsx-data-size N  Size of each DSX data disk in GiB (default: 50)
 --dsx-data-disks N  Number of data disks per DSX, 1-8 (default: 1), see "Data disks and RAID"
@@ -59,6 +61,7 @@ Examples
 ./deploy.sh --config my-standalone.yaml                 deploy with the default image
 ./deploy.sh --config my-cluster.yaml --wait             deploy and wait until all nodes are ONLINE
 ./deploy.sh --config my-cluster.yaml --dsx-data-disks 3 --dsx-data-size 200   three 200 GiB data disks per DSX
+./deploy.sh --config my-cluster.yaml --size minimal --wait   smallest nodes, e.g. for a cluster with many DSX
 ./deploy.sh --config my-cluster.yaml --verify           is the cluster up? prints https://<IP>:8443
 ./deploy.sh --cleanup                                   show and remove everything deployed (no --config needed)
 ./deploy.sh --cleanup --config my-standalone.yaml       remove only the nodes of this YAML
@@ -124,7 +127,20 @@ For scripts and tools (e.g. an MCP server) deploy.sh can be driven without promp
 - The config drive is written with mtools (no loop mount), so parallel runs share no mount point.
 - Exit codes: 0 = ok / cluster up, 1 = error or cluster not (yet) complete.
 
-VM sizes: minimum, recommended and what the script uses
+VM sizes (--size)
+--size         Anvil               DSX
+minimal        4 CPUs / 16 GiB     2 CPUs /  4 GiB     minimum of the Hammerspace installer; many nodes on one host
+standard       8 CPUs / 16 GiB     4 CPUs /  8 GiB     default
+recommended   16 CPUs / 64 GiB     8 CPUs / 16 GiB     recommendation of the Hammerspace installer
+
+--size only sets CPUs and memory, the disks have their own options. It is not stored in the YAML, so repeat it
+when you deploy the same YAML again. --dry-run shows the totals of the deployment and what the host has left.
+Before anything is changed, the script compares the memory of all nodes with the host: total memory minus the
+memory assigned to other running VMs minus 4 GiB for the host (HOST_RESERVE_MB in deploy.sh). VMs of the same YAML
+do not count, they are replaced. If it does not fit, the script stops; --no-memory-check turns this into a warning.
+More vCPUs than the host has CPUs only give a warning: that works, but is slow.
+
+Minimum and recommended values of the installer
 The Hammerspace installer has minimum and recommended values per node type (read from the hardware check of
 5.3.1-1242). With an installer YAML, as used here, the installer does not stop at this check, so
 a node that is too small goes unnoticed.
@@ -139,9 +155,10 @@ Size per data disk (GB)    20          200     100**         10           10    
 *  virtual size of the base image; the node disk is a thin overlay (libvirt) or linked clone (Proxmox)
 ** GiB; change it with --anvil-data-size and --dsx-data-size, the number of DSX disks with --dsx-data-disks
 
-The defaults are meant for a lab: at or above the minimum, mostly below the recommendation. CPUs and memory are
-set at the top of deploy.sh (ANVIL_VM_VCPUS, ANVIL_VM_MEMORY, DSX_VM_VCPUS, DSX_VM_MEMORY; memory in MiB), for
-libvirt and Proxmox alike. The Anvil already runs with the minimum memory, do not go lower.
+The column "script" is --size standard. It is meant for a lab: at or above the minimum, mostly below the
+recommendation. Its CPUs and memory are set at the top of deploy.sh (ANVIL_VM_VCPUS, ANVIL_VM_MEMORY, DSX_VM_VCPUS,
+DSX_VM_MEMORY; memory in MiB), for libvirt and Proxmox alike. The Anvil already runs with the minimum memory, do
+not go lower.
 
 Data disks and RAID
 Every Anvil gets one data disk, every DSX one or more (--dsx-data-disks). How the DSX combines its disks is

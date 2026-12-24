@@ -10,7 +10,7 @@ set -Eeuo pipefail
 #  and Claude (Anthropic)                   #
 #############################################
 
-SCRIPT_VERSION="2026-12-24.1"
+SCRIPT_VERSION="2026-12-24.2"
 
 #############################################
 #                 CONFIG
@@ -41,6 +41,13 @@ PVE_BRIDGE="vmbr0"
 PVE_TEMPLATE_VMID=9000    # first VMID tried for the template
 PVE_VMID_START=9101       # first VMID tried for the nodes
 PVE_TAG="hs-autodeploy"   # set on every VM this script creates (--cleanup without --config)
+
+# CPUs and memory (MiB) per node: these are the values of --size standard, the default.
+# --size minimal / recommended use the minimum / recommended values of the Hammerspace
+# installer (hardware check of 5.3.1-1242), see set_size.
+VM_SIZE="standard"        # --size minimal|standard|recommended
+HOST_RESERVE_MB=4096      # memory that must stay free for the host itself (MiB)
+MEMORY_CHECK=true         # false or --no-memory-check: deploy even if the memory does not fit
 
 ANVIL_VM_VCPUS=8
 ANVIL_VM_MEMORY=16384
@@ -220,6 +227,12 @@ Options:
   --config FILE         Installer YAML (required, except for --cleanup and --help);
                         copied to every node as installer.yaml on its config drive
   --image FILE          Hammerspace qcow2 base image (default: $HSIMAGE next to the script)
+  --size NAME           CPUs and memory per node (default: standard):
+                          minimal      Anvil  4 CPUs / 16 GiB, DSX 2 CPUs /  4 GiB
+                          standard     Anvil $ANVIL_VM_VCPUS CPUs / $((ANVIL_VM_MEMORY / 1024)) GiB, DSX $DSX_VM_VCPUS CPUs / $((DSX_VM_MEMORY / 1024)) GiB (top of this script)
+                          recommended  Anvil 16 CPUs / 64 GiB, DSX 8 CPUs / 16 GiB
+                        minimal and recommended are the values of the Hammerspace installer
+  --no-memory-check     Deploy even if the memory of all running VMs would not fit on the host
   --anvil-data-size N   Size of the Anvil data disk in GiB (default: $ANVIL_VM_DISK_DATA_SIZE)
   --dsx-data-size N     Size of each DSX data disk in GiB (default: $DSX_VM_DISK_DATA_SIZE)
   --dsx-data-disks N    Number of data disks per DSX, 1-8 (default: $DSX_VM_DATA_DISKS). How they are combined
@@ -265,6 +278,18 @@ EOF
     exit 0
 }
 
+# CPUs and memory of --size; standard = the values at the top of the script
+set_size() {
+    case "$1" in
+        minimal)     ANVIL_VM_VCPUS=4;  ANVIL_VM_MEMORY=16384; DSX_VM_VCPUS=2; DSX_VM_MEMORY=4096 ;;
+        standard)    ANVIL_VM_VCPUS=$STD_ANVIL_VCPUS; ANVIL_VM_MEMORY=$STD_ANVIL_MEMORY
+                     DSX_VM_VCPUS=$STD_DSX_VCPUS; DSX_VM_MEMORY=$STD_DSX_MEMORY ;;
+        recommended) ANVIL_VM_VCPUS=16; ANVIL_VM_MEMORY=65536; DSX_VM_VCPUS=8; DSX_VM_MEMORY=16384 ;;
+        *) err "--size must be minimal, standard or recommended, not '$1'"; exit 1 ;;
+    esac
+    VM_SIZE=$1
+}
+
 # $1 = option, $2 = value: whole GiB (1-16384) or number of disks (1-8)
 set_disk_option() {
     local max=16384
@@ -292,6 +317,8 @@ parse_args() {
     STATUS_ONLY=false
     DRY_RUN=false
     NO_LOG=false
+    STD_ANVIL_VCPUS=$ANVIL_VM_VCPUS; STD_ANVIL_MEMORY=$ANVIL_VM_MEMORY
+    STD_DSX_VCPUS=$DSX_VM_VCPUS; STD_DSX_MEMORY=$DSX_VM_MEMORY
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --help|-h)       show_help ;;
@@ -318,6 +345,10 @@ parse_args() {
             --platform)      [[ $# -ge 2 ]] || { err "--platform needs libvirt or proxmox"; exit 1; }
                              PLATFORM="$2"; shift ;;
             --platform=*)    PLATFORM="${1#*=}" ;;
+            --size)          [[ $# -ge 2 ]] || { err "--size needs minimal, standard or recommended"; exit 1; }
+                             set_size "$2"; shift ;;
+            --size=*)        set_size "${1#*=}" ;;
+            --no-memory-check) MEMORY_CHECK=false ;;
             --anvil-data-size|--dsx-data-size|--dsx-data-disks)
                              [[ $# -ge 2 ]] || { err "$1 needs a number"; exit 1; }
                              set_disk_option "$1" "$2"; shift ;;
@@ -1438,6 +1469,52 @@ check_data_disks() {
     done < <(node_ids)
 }
 
+# Memory (MiB) of all running VMs except the nodes of this YAML (those get replaced)
+other_vms_memory() {
+    local own="" nid name kib sum=0
+    while IFS= read -r nid; do own+=" $(node_hostname "$nid") "; done < <(node_ids)
+    if is_pve; then
+        while read -r name kib; do
+            [[ "$own" == *" $name "* ]] || sum=$((sum + kib))
+        done < <(qm list 2>/dev/null | awk 'NR > 1 && $3 == "running" {print $2, $4}')
+    else
+        while IFS= read -r name; do
+            [[ -z "$name" || "$own" == *" $name "* ]] && continue
+            kib=$(virsh dominfo "$name" 2>/dev/null | awk '/^Max memory:/ {print $3}')
+            sum=$((sum + ${kib:-0} / 1024))
+        done < <(virsh list --name 2>/dev/null)
+    fi
+    echo "$sum"
+}
+
+# Totals of this deployment against the host. Counts the assigned memory, not the used one: a VM
+# may use all of it later, and a host without swap then kills VMs. Too little memory is refused
+# before anything is changed, overbooked CPUs are only slow and get a warning. Sets TOTALS_JSON.
+check_host_capacity() {
+    local nid nodes=0 cpus=0 mem=0 host_cpus host_mem others free
+    while IFS= read -r nid; do
+        node_size "$nid"
+        nodes=$((nodes + 1)); cpus=$((cpus + N_VCPUS)); mem=$((mem + N_MEM))
+    done < <(node_ids)
+    host_cpus=$(getconf _NPROCESSORS_ONLN)   # online CPUs; nproc --all counts hot-plug slots
+    host_mem=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)
+    others=$(other_vms_memory)
+    free=$((host_mem - HOST_RESERVE_MB - others))
+    (( free < 0 )) && free=0
+    TOTALS_JSON="\"size\":$(jstr "$VM_SIZE"),\"totals\":{\"nodes\":$nodes,\"vcpus\":$cpus,\"memory_mib\":$mem},\"host\":{\"cpus\":$host_cpus,\"memory_mib\":$host_mem,\"other_vms_mib\":$others,\"reserve_mib\":$HOST_RESERVE_MB,\"available_mib\":$free}"
+    log "Size $VM_SIZE: $nodes nodes, $cpus vCPUs, $((mem / 1024)) GiB memory; host: $host_cpus CPUs, $((free / 1024)) of $((host_mem / 1024)) GiB available"
+    (( cpus > host_cpus )) && warn "CPUs overbooked: $cpus vCPUs on $host_cpus host CPUs"
+    if (( mem > free )); then
+        local msg="not enough memory: $nodes nodes need $mem MiB, available are $free MiB ($host_mem MiB minus $others MiB for other running VMs and $HOST_RESERVE_MB MiB for the host)"
+        if [[ "$MEMORY_CHECK" == "true" ]]; then
+            err "$msg; use a smaller --size, fewer nodes or --no-memory-check"
+            exit 1
+        fi
+        warn "$msg"
+    fi
+    return 0
+}
+
 # Sets N_EXISTS, N_STATE, N_VMID, N_CD (config drive attached) for host $1
 node_vm_state() {
     local host=$1 img
@@ -1653,9 +1730,10 @@ main() {
         json_emit "$(json_head check true),\"dns_findings\":$DNS_FINDINGS,\"dns\":[$(IFS=,; echo "${DNS_JSON[*]}")],\"image\":$(image_json)"
         exit 0
     fi
+    check_host_capacity
     if [[ "$DRY_RUN" == "true" ]]; then
         show_plan
-        json_emit "$(json_head deploy true),\"dry_run\":true,$PLAN_JSON,\"dns_findings\":$DNS_FINDINGS,\"dns\":[$(IFS=,; echo "${DNS_JSON[*]}")]"
+        json_emit "$(json_head deploy true),\"dry_run\":true,$TOTALS_JSON,$PLAN_JSON,\"dns_findings\":$DNS_FINDINGS,\"dns\":[$(IFS=,; echo "${DNS_JSON[*]}")]"
         exit 0
     fi
 
@@ -1692,7 +1770,7 @@ main() {
     show_status >/dev/null
     local vj=""
     [[ "$WAIT" == "true" ]] && vj=",\"verify\":{$(verify_json_fields "$vrc")}"
-    json_emit "$(json_head deploy "$([[ $vrc -eq 0 && $crc -eq 0 ]] && echo true || echo false)"),\"dry_run\":false,\"waited\":$(jbool "$WAIT"),\"duration_s\":$(( $(date +%s) - start_time )),\"nodes\":[$(IFS=,; echo "${STATUS_JSON[*]}")]$vj"
+    json_emit "$(json_head deploy "$([[ $vrc -eq 0 && $crc -eq 0 ]] && echo true || echo false)"),\"dry_run\":false,\"size\":$(jstr "$VM_SIZE"),\"waited\":$(jbool "$WAIT"),\"duration_s\":$(( $(date +%s) - start_time )),\"nodes\":[$(IFS=,; echo "${STATUS_JSON[*]}")]$vj"
     [[ $vrc -ne 0 ]] && exit "$vrc"
     exit "$crc"
 }
