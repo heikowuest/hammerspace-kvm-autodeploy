@@ -124,6 +124,25 @@ For scripts and tools (e.g. an MCP server) deploy.sh can be driven without promp
 - The config drive is written with mtools (no loop mount), so parallel runs share no mount point.
 - Exit codes: 0 = ok / cluster up, 1 = error or cluster not (yet) complete.
 
+VM sizes: minimum, recommended and what the script uses
+The Hammerspace installer has minimum and recommended values per node type (read from the hardware check of
+5.3.1-1242). With an installer YAML, as used here, the installer does not stop at this check, so
+a node that is too small goes unnoticed.
+
+                      Anvil                             DSX
+                      minimum  recommended  script      minimum  recommended  script
+CPUs                        4           16       8            2            8       4
+Memory (GiB)               16           64      16            4           16       8
+Boot disk (GB)             55          200     200*          50          100     200*
+Data disks                  1            2       1            0            0       1
+Size per data disk (GB)    20          200     100**         10           10      50**
+*  virtual size of the base image; the node disk is a thin overlay (libvirt) or linked clone (Proxmox)
+** GiB; change it with --anvil-data-size and --dsx-data-size, the number of DSX disks with --dsx-data-disks
+
+The defaults are meant for a lab: at or above the minimum, mostly below the recommendation. CPUs and memory are
+set at the top of deploy.sh (ANVIL_VM_VCPUS, ANVIL_VM_MEMORY, DSX_VM_VCPUS, DSX_VM_MEMORY; memory in MiB), for
+libvirt and Proxmox alike. The Anvil already runs with the minimum memory, do not go lower.
+
 Data disks and RAID
 Every Anvil gets one data disk, every DSX one or more (--dsx-data-disks). How the DSX combines its disks is
 decided by the Hammerspace installer from storage.options of that node in the YAML (checked with 5.3.1-1242):
