@@ -34,6 +34,9 @@ Key Features:
 Command Line Options
 --config FILE      Installer YAML (required, except for --cleanup and --help)
 --image FILE       Hammerspace qcow2 base image (default: HSIMAGE in deploy.sh, next to the script)
+--anvil-data-size N  Size of the Anvil data disk in GiB (default: 100)
+--dsx-data-size N  Size of each DSX data disk in GiB (default: 50)
+--dsx-data-disks N  Number of data disks per DSX, 1-8 (default: 1), see "Data disks and RAID"
 --platform P       libvirt or proxmox (default: proxmox if "qm" exists, else libvirt)
 --vnc-password PW  VNC password (default: cluster.password from the YAML, 'none' = no password)
 --uefi             UEFI firmware (OVMF, Secure Boot off) instead of BIOS, see Notes
@@ -55,6 +58,7 @@ Command Line Options
 Examples
 ./deploy.sh --config my-standalone.yaml                 deploy with the default image
 ./deploy.sh --config my-cluster.yaml --wait             deploy and wait until all nodes are ONLINE
+./deploy.sh --config my-cluster.yaml --dsx-data-disks 3 --dsx-data-size 200   three 200 GiB data disks per DSX
 ./deploy.sh --config my-cluster.yaml --verify           is the cluster up? prints https://<IP>:8443
 ./deploy.sh --cleanup                                   show and remove everything deployed (no --config needed)
 ./deploy.sh --cleanup --config my-standalone.yaml       remove only the nodes of this YAML
@@ -120,14 +124,37 @@ For scripts and tools (e.g. an MCP server) deploy.sh can be driven without promp
 - The config drive is written with mtools (no loop mount), so parallel runs share no mount point.
 - Exit codes: 0 = ok / cluster up, 1 = error or cluster not (yet) complete.
 
+Data disks and RAID
+Every Anvil gets one data disk, every DSX one or more (--dsx-data-disks). How the DSX combines its disks is
+decided by the Hammerspace installer from storage.options of that node in the YAML (checked with 5.3.1-1242):
+- no options:      every disk becomes a volume of its own (XFS)
+- raid0:           one stripe (md RAID0, 64 KiB chunk) over all disks; no effect with a single disk
+- raid1:           mirrored pairs, one volume per pair; even number of disks, at least 2
+- raid0 and raid1: RAID10; even number of disks, at least 4
+Example for a DSX node:
+    storage:
+      options:
+        - raid0
+The script refuses raid1 and RAID10 with too few or an odd number of disks before it changes anything, and
+--dry-run shows the resulting layout per node. All data disks of a DSX have the same size.
+The config drive is a USB disk (libvirt) or a CD-ROM (Proxmox): the DSX installer uses every virtio disk except
+vda as a data disk. Versions before 2026-12-24.1 attached it as a virtio disk, so it ended up as an 11 MiB
+volume /hsvol0 that is gone once the config drive has been removed (with raid0 the whole stripe is lost).
+
+MAC addresses
+Every VM gets a fixed MAC address made from the last three octets of its IPv4 address (x.1.2.30 ->
+52:54:00:01:02:1e), on libvirt and Proxmox. A new VM on a reused IP therefore looks like the same device to
+switches and network controllers; with random addresses UniFi, for example, reports an IP conflict for a few
+minutes after a redeployment. --dry-run --json shows the address of each node.
+
 Proxmox VE
 On a Proxmox VE host (qm present, or --platform proxmox) the script uses qm/pvesm instead of virt-install/virsh:
 - The base image is imported once into a template VM "hs-tmpl-<image name>" (first free VMID from 9000) on
   PVE_STORAGE (default local-zfs). Later deployments reuse it.
 - Every node is a linked clone of the template (first free VMIDs from 9101): q35, CPU type host, virtio NIC on
-  PVE_BRIDGE (default vmbr0), virtio disks as with libvirt (vda root, vdb config drive, vdc data), serial console.
+  PVE_BRIDGE (default vmbr0), virtio disks as with libvirt (vda root, vdb... data), serial console.
   All VMs get the tag hs-autodeploy.
-- PVE only attaches volumes of a storage: the config drive is imported as a 16 MiB volume and the local image
+- PVE only attaches volumes of a storage: the config drive is imported as a 16 MiB volume, attached as CD-ROM (ide2), and the local image
   file (with cluster.password) is deleted right away. Removing the config drive deletes that volume.
 - --uefi: OVMF with an EFI disk without pre-enrolled keys (Secure Boot off); the grubenv fix (see Notes) is
   written to the clone's disk.

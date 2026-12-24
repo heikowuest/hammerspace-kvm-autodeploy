@@ -10,7 +10,7 @@ set -Eeuo pipefail
 #  and Claude (Anthropic)                   #
 #############################################
 
-SCRIPT_VERSION="2026-12-22.1"
+SCRIPT_VERSION="2026-12-24.1"
 
 #############################################
 #                 CONFIG
@@ -44,11 +44,12 @@ PVE_TAG="hs-autodeploy"   # set on every VM this script creates (--cleanup witho
 
 ANVIL_VM_VCPUS=8
 ANVIL_VM_MEMORY=16384
-ANVIL_VM_DISK_DATA_SIZE=100
+ANVIL_VM_DISK_DATA_SIZE=100   # GiB, --anvil-data-size
 
 DSX_VM_VCPUS=4
 DSX_VM_MEMORY=8192
-DSX_VM_DISK_DATA_SIZE=50
+DSX_VM_DISK_DATA_SIZE=50      # GiB per disk, --dsx-data-size
+DSX_VM_DATA_DISKS=1           # data disks per DSX, --dsx-data-disks (1-8)
 
 VM_OS_VARIANT="centos8"
 VM_IMPORT="--import"
@@ -219,6 +220,12 @@ Options:
   --config FILE         Installer YAML (required, except for --cleanup and --help);
                         copied to every node as installer.yaml on its config drive
   --image FILE          Hammerspace qcow2 base image (default: $HSIMAGE next to the script)
+  --anvil-data-size N   Size of the Anvil data disk in GiB (default: $ANVIL_VM_DISK_DATA_SIZE)
+  --dsx-data-size N     Size of each DSX data disk in GiB (default: $DSX_VM_DISK_DATA_SIZE)
+  --dsx-data-disks N    Number of data disks per DSX, 1-8 (default: $DSX_VM_DATA_DISKS). How they are combined
+                        is set per node in the YAML (storage.options): none = one volume per
+                        disk, raid0 = stripe, raid1 = mirrored pairs (even number, min. 2),
+                        raid0 + raid1 = RAID10 (even number, min. 4)
   --platform P          libvirt or proxmox (default: proxmox if 'qm' exists, else libvirt)
   --vnc-password PW     VNC password (default: cluster.password from the YAML, 'none' = no password;
                         libvirt only, on Proxmox use the console in the web UI)
@@ -256,6 +263,21 @@ Runs on the same YAML are mutually exclusive (lock file in $LOCK_DIR/ next to th
 --status, --check and --dry-run take no lock.
 EOF
     exit 0
+}
+
+# $1 = option, $2 = value: whole GiB (1-16384) or number of disks (1-8)
+set_disk_option() {
+    local max=16384
+    [[ "$1" == "--dsx-data-disks" ]] && max=8
+    if ! [[ "$2" =~ ^[1-9][0-9]{0,4}$ ]] || (( $2 > max )); then
+        err "$1 needs a whole number from 1 to $max, not '$2'"
+        exit 1
+    fi
+    case "$1" in
+        --anvil-data-size) ANVIL_VM_DISK_DATA_SIZE=$2 ;;
+        --dsx-data-size)   DSX_VM_DISK_DATA_SIZE=$2 ;;
+        --dsx-data-disks)  DSX_VM_DATA_DISKS=$2 ;;
+    esac
 }
 
 parse_args() {
@@ -296,6 +318,11 @@ parse_args() {
             --platform)      [[ $# -ge 2 ]] || { err "--platform needs libvirt or proxmox"; exit 1; }
                              PLATFORM="$2"; shift ;;
             --platform=*)    PLATFORM="${1#*=}" ;;
+            --anvil-data-size|--dsx-data-size|--dsx-data-disks)
+                             [[ $# -ge 2 ]] || { err "$1 needs a number"; exit 1; }
+                             set_disk_option "$1" "$2"; shift ;;
+            --anvil-data-size=*|--dsx-data-size=*|--dsx-data-disks=*)
+                             set_disk_option "${1%%=*}" "${1#*=}" ;;
             --vnc-password)  [[ $# -ge 2 ]] || { err "--vnc-password needs a value"; exit 1; }
                              VNC_PASSWORD="$2"; shift ;;
             --vnc-password=*) VNC_PASSWORD="${1#*=}" ;;
@@ -336,6 +363,16 @@ is_pve() { [[ "$PLATFORM" == "proxmox" ]]; }
 node_ids()      { yq '.nodes | keys | .[]' "$INSTALLERSOURCE"; }
 node_hostname() { yq ".nodes.\"$1\".hostname" "$INSTALLERSOURCE"; }
 node_ip()       { yq ".nodes.\"$1\".networks[].ips[0] // \"\"" "$INSTALLERSOURCE" | sed -n '1p' | cut -d/ -f1; }
+# Fixed MAC address from the last three octets of the node's IPv4 address, e.g. x.49.101.32 ->
+# 52:54:00:31:65:20. A redeployed IP keeps its MAC, so switches and network controllers do not
+# see two devices with one IP (random MACs: false "IP conflict" alarms). Empty without an IPv4.
+node_mac() {
+    local ip a b c d
+    ip=$(node_ip "$1")
+    [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 0
+    IFS=. read -r a b c d <<< "$ip"
+    printf '52:54:00:%02x:%02x:%02x' "$((10#$b))" "$((10#$c))" "$((10#$d))"
+}
 node_dir()      { echo "$BASEDIR/$1"; }
 
 # VMID of the Proxmox VM named $1 (empty if none)
@@ -895,6 +932,7 @@ fix_uefi_grubenv() {
 # Written with mtools, without a loop mount: parallel runs share no mount point.
 deploy_config_drive() {
     local empty
+    local -a fat_args
     command -v mcopy >/dev/null 2>&1 && command -v mmd >/dev/null 2>&1 \
         || { err "mtools missing (mcopy/mmd) – install it: dnf install mtools / apt install mtools"; exit 1; }
     empty=$(mktemp)
@@ -906,7 +944,9 @@ deploy_config_drive() {
         rm -f -- "$IMAGE_PATH"
         truncate -s 16M "$IMAGE_PATH"
         chmod 644 "$IMAGE_PATH"
-        mkfs.vfat -F 32 "$IMAGE_PATH" >/dev/null 2>&1 || { err "mkfs.vfat failed for $IMAGE_PATH"; exit 1; }
+        # a CD-ROM (PVE) has 2048-byte sectors, the file system must use them too
+        if is_pve; then fat_args=(-S 2048); else fat_args=(-F 32); fi
+        mkfs.vfat "${fat_args[@]}" "$IMAGE_PATH" >/dev/null 2>&1 || { err "mkfs.vfat failed for $IMAGE_PATH"; exit 1; }
         mmd -i "$IMAGE_PATH" ::/etc
         mcopy -n -i "$IMAGE_PATH" "$empty" ::/COPY_TO_HAMMERSPACE
         mcopy -n -i "$IMAGE_PATH" "$DIR/installer.yaml" ::/etc/installer.yaml
@@ -932,13 +972,15 @@ vnc_graphics() {
 }
 
 # Proxmox: size the clones, attach config drive and data disk, start them.
-# Disk order as with libvirt: vda root, vdb config drive, vdc data.
+# Disk order as with libvirt: vda root, vdb... data. The config drive must not be a virtio/SCSI
+# disk: the DSX installer (5.3.1) takes every such disk as a data disk - also into a RAID - and
+# only skips CD-ROMs and USB disks. libvirt: USB disk, PVE: CD-ROM.
 # PVE only attaches volumes of a storage, so the config drive image is imported into a small
-# volume on PVE_STORAGE (slot PVE_CD_SLOT) and the file (with cluster.password) deleted.
-PVE_CD_SLOT="virtio1"
+# volume on PVE_STORAGE (CD-ROM in slot PVE_CD_SLOT) and the file (with cluster.password) deleted.
+PVE_CD_SLOT="ide2"
 pve_deploy_vms() {
-    local nid host dir id ha vcpus mem data
-    local -a fw_args=()
+    local nid host dir id ha vcpus mem data disks i cd_vol mac
+    local -a fw_args=() data_args
     if [[ "$BOOT_MODE" == "uefi" ]]; then
         fw_args=(--bios ovmf --efidisk0 "$PVE_STORAGE:1,efitype=4m,pre-enrolled-keys=0")
         log "Firmware: UEFI (OVMF, Secure Boot off)"
@@ -953,16 +995,23 @@ pve_deploy_vms() {
         [[ -n "$id" ]] || { err "VM $host not found"; exit 1; }
         ha=$(yq -r ".nodes[\"$nid\"].ha_mode" "$INSTALLERSOURCE" 2>/dev/null || echo "null")
         if [[ "$ha" != "null" ]]; then
-            vcpus=$ANVIL_VM_VCPUS; mem=$ANVIL_VM_MEMORY; data=$ANVIL_VM_DISK_DATA_SIZE
+            vcpus=$ANVIL_VM_VCPUS; mem=$ANVIL_VM_MEMORY; data=$ANVIL_VM_DISK_DATA_SIZE; disks=1
         else
-            vcpus=$DSX_VM_VCPUS; mem=$DSX_VM_MEMORY; data=$DSX_VM_DISK_DATA_SIZE
+            vcpus=$DSX_VM_VCPUS; mem=$DSX_VM_MEMORY; data=$DSX_VM_DISK_DATA_SIZE; disks=$DSX_VM_DATA_DISKS
         fi
-        log "Deploying $host (VMID $id, $vcpus vCPU, $mem MiB, data ${data}G)..."
+        data_args=()
+        for ((i = 0; i < disks; i++)); do data_args+=(--"virtio$((i + 1))" "$PVE_STORAGE:$data"); done
+        log "Deploying $host (VMID $id, $vcpus vCPU, $mem MiB, data ${disks}x${data}G)..."
+        # import-from does not work together with media=cdrom: import first, then attach
+        pve_cmd qm disk import "$id" "$dir/$CONFIG_DRIVE_IMAGE" "$PVE_STORAGE"
+        cd_vol=$(qm config "$id" | sed -n 's/^unused[0-9]*: \([^,]*\).*/\1/p' | tail -1)
+        [[ -n "$cd_vol" ]] || { err "$host: import of the config drive failed"; exit 1; }
+        mac=$(node_mac "$nid")
         pve_cmd qm set "$id" --cores "$vcpus" --sockets 1 --memory "$mem" --balloon 0 \
             --cpu host --ostype l26 --machine q35 \
-            --net0 "virtio,bridge=$PVE_BRIDGE" \
-            --"$PVE_CD_SLOT" "$PVE_STORAGE:0,import-from=$dir/$CONFIG_DRIVE_IMAGE" \
-            --virtio2 "$PVE_STORAGE:$data" \
+            --net0 "virtio${mac:+=$mac},bridge=$PVE_BRIDGE" \
+            --"$PVE_CD_SLOT" "$cd_vol,media=cdrom" \
+            "${data_args[@]}" \
             --serial0 socket --boot order=virtio0 \
             "${fw_args[@]}" \
             --tags "$PVE_TAG" \
@@ -974,7 +1023,8 @@ pve_deploy_vms() {
 
 deploy_vms() {
     if is_pve; then pve_deploy_vms; return; fi
-    local graphics
+    local graphics i data_disk mac
+    local -a data_args
     graphics=$(vnc_graphics)
     if [[ "$graphics" == *password=* ]]; then
         log "VNC password: first 8 characters of $([[ -n "$VNC_PASSWORD" ]] && echo "--vnc-password" || echo "cluster.password")"
@@ -999,16 +1049,23 @@ deploy_vms() {
             VM_VCPUS=$ANVIL_VM_VCPUS
             VM_MEMORY=$ANVIL_VM_MEMORY
             VM_DISK_DATA_SIZE=$ANVIL_VM_DISK_DATA_SIZE
+            VM_DATA_DISKS=1
         else
             # ha_mode missing or null -> DSX
             VM_VCPUS=$DSX_VM_VCPUS
             VM_MEMORY=$DSX_VM_MEMORY
             VM_DISK_DATA_SIZE=$DSX_VM_DISK_DATA_SIZE
+            VM_DATA_DISKS=$DSX_VM_DATA_DISKS
         fi
 
-        DATA_DISK="$DIR/data0.img"
-        [[ -f "$DATA_DISK" ]] || log_cmd qemu-img create -f raw "$DATA_DISK" "${VM_DISK_DATA_SIZE}G"
-        log "Deploying $HOSTNAME..."
+        data_args=()
+        for ((i = 0; i < VM_DATA_DISKS; i++)); do
+            data_disk="$DIR/data$i.img"
+            [[ -f "$data_disk" ]] || log_cmd qemu-img create -f raw "$data_disk" "${VM_DISK_DATA_SIZE}G"
+            data_args+=(--disk "path=$data_disk,format=raw,bus=virtio")
+        done
+        log "Deploying $HOSTNAME (data ${VM_DATA_DISKS}x${VM_DISK_DATA_SIZE}G)..."
+        mac=$(node_mac "$nid")
         log_cmd virt-install \
             --name "$HOSTNAME" \
             --vcpus "$VM_VCPUS" \
@@ -1018,9 +1075,9 @@ deploy_vms() {
             $VM_IMPORT \
             "${boot_args[@]}" \
             --disk path="$DIR/$ROOT_DISK",format=qcow2,bus=virtio \
-            --disk path="$DIR/$CONFIG_DRIVE_IMAGE",format=raw,bus=virtio \
-            --disk path="$DATA_DISK",format=raw,bus=virtio \
-            --network network="$KVMBRIDGE",model=virtio \
+            --disk path="$DIR/$CONFIG_DRIVE_IMAGE",format=raw,bus=usb \
+            "${data_args[@]}" \
+            --network "network=$KVMBRIDGE,model=virtio${mac:+,mac=$mac}" \
             --graphics "$graphics" \
             --console "$VM_CONSOLE" \
             --video "$VM_VIDEO" \
@@ -1285,18 +1342,16 @@ remove_config_drives() {
                 continue
             fi
             if is_pve; then
-                local vol unused
+                local vol
                 vol=$(qm config "$vm" | sed -n "s/^$target: \([^,]*\).*/\1/p")
-                # running VM: hot-unplug; the volume becomes unusedN. If it cannot be
-                # unplugged, the removal stays a pending change until the VM is stopped.
-                qm set "$vm" --delete "$target" >/dev/null
-                if [[ $'\n'"$(qm config "$vm" --current)" == *$'\n'"$target: "* ]]; then
-                    warn "  $host: config drive ($target) could not be hot-unplugged – removed at the next VM stop"
+                # eject the CD (also in a running VM), then delete its volume
+                qm set "$vm" --"$target" none,media=cdrom >/dev/null
+                if [[ "$(qm config "$vm" --current)" == *"$vol"* ]]; then
+                    warn "  $host: config drive ($target) could not be ejected – run --remove-config-drives again after a VM stop"
                     CD_PENDING+=("$host")
                     continue
                 fi
-                unused=$(qm config "$vm" | awk -v v="$vol" '$1 ~ /^unused[0-9]+:$/ && $2 == v {sub(/:$/, "", $1); print $1}')
-                [[ -n "$unused" ]] && qm set "$vm" --delete "$unused" >/dev/null
+                pvesm free "$vol" >/dev/null || warn "  $host: volume $vol could not be deleted"
                 rm -f -- "$img"
                 log "  $host: config drive ($target, $vol) detached and deleted"
                 CD_REMOVED+=("$host")
@@ -1332,14 +1387,55 @@ remove_config_drives() {
 
 jarr() { local o="" x; for x in "$@"; do o+="${o:+,}$(jstr "$x")"; done; printf '[%s]' "$o"; }
 
-# Sets N_ROLE (anvil|dsx), N_HA, N_VCPUS, N_MEM (MiB), N_DATA (GiB) for node id $1
+# Sets N_ROLE (anvil|dsx), N_HA, N_VCPUS, N_MEM (MiB), N_DATA (GiB per disk), N_DISKS for node id $1
 node_size() {
     N_HA=$(yq -r ".nodes[\"$1\"].ha_mode" "$INSTALLERSOURCE" 2>/dev/null || echo "null")
     if [[ "$N_HA" != "null" ]]; then
-        N_ROLE=anvil; N_VCPUS=$ANVIL_VM_VCPUS; N_MEM=$ANVIL_VM_MEMORY; N_DATA=$ANVIL_VM_DISK_DATA_SIZE
+        N_ROLE=anvil; N_VCPUS=$ANVIL_VM_VCPUS; N_MEM=$ANVIL_VM_MEMORY; N_DATA=$ANVIL_VM_DISK_DATA_SIZE; N_DISKS=1
     else
-        N_ROLE=dsx; N_HA=""; N_VCPUS=$DSX_VM_VCPUS; N_MEM=$DSX_VM_MEMORY; N_DATA=$DSX_VM_DISK_DATA_SIZE
+        N_ROLE=dsx; N_HA=""; N_VCPUS=$DSX_VM_VCPUS; N_MEM=$DSX_VM_MEMORY; N_DATA=$DSX_VM_DISK_DATA_SIZE; N_DISKS=$DSX_VM_DATA_DISKS
     fi
+}
+
+# Data layout the Hammerspace installer (5.3.1) builds from the node's storage.options in the YAML:
+# none = one volume per disk, raid0 = one stripe, raid1 = mirrored pairs, raid0+raid1 = RAID10.
+# Sets N_RAID (none|raid0|raid1|raid10) and N_LAYOUT (text) for node id $1; needs node_size first.
+node_raid() {
+    local o r0=false r1=false
+    while IFS= read -r o; do
+        case "$o" in
+            raid0) r0=true ;;
+            raid1) r1=true ;;
+            ""|null) ;;
+            *) warn "$(node_hostname "$1"): unknown storage option '$o' in the YAML (known: raid0, raid1)" ;;
+        esac
+    done < <(yq -r "(.nodes[\"$1\"].storage.options // []) | .[]" "$INSTALLERSOURCE" 2>/dev/null || true)
+    case "$r0$r1" in
+        truetrue)  N_RAID=raid10; N_LAYOUT="RAID10 over $N_DISKS disks" ;;
+        truefalse) N_RAID=raid0;  N_LAYOUT="RAID0 over $N_DISKS disks"
+                   [[ $N_DISKS -eq 1 ]] && N_LAYOUT="1 disk, raid0 has no effect" ;;
+        falsetrue) N_RAID=raid1;  N_LAYOUT="$((N_DISKS / 2)) RAID1 pair(s)" ;;
+        *)         N_RAID=none;   N_LAYOUT="$N_DISKS single disk(s)" ;;
+    esac
+    return 0
+}
+
+# Refuse RAID modes the number of data disks does not allow (before anything is changed)
+check_data_disks() {
+    local nid min
+    while IFS= read -r nid; do
+        node_size "$nid"
+        node_raid "$nid"
+        case "$N_RAID" in
+            raid1)  min=2 ;;
+            raid10) min=4 ;;
+            *)      continue ;;
+        esac
+        if (( N_DISKS < min || N_DISKS % 2 )); then
+            err "$(node_hostname "$nid"): $N_RAID needs an even number of data disks, at least $min, not $N_DISKS (storage.options in the YAML, --dsx-data-disks)"
+            exit 1
+        fi
+    done < <(node_ids)
 }
 
 # Sets N_EXISTS, N_STATE, N_VMID, N_CD (config drive attached) for host $1
@@ -1429,9 +1525,10 @@ show_plan() {
         host=$(node_hostname "$nid")
         ip=$(node_ip "$nid")
         node_size "$nid"
-        log "$(printf '  create %-16s %-6s %-15s %2s vCPU %6s MiB  data %4sG  %s' "$host" "$N_ROLE" "${ip:--}" \
-            "$N_VCPUS" "$N_MEM" "$N_DATA" "$BOOT_MODE")"
-        create+="${create:+,}{\"name\":$(jstr "$host"),\"role\":$(jstr "$N_ROLE"),\"ha_mode\":$(jstr "$N_HA"),\"ip\":$(jstr "$ip"),\"vcpus\":$N_VCPUS,\"memory_mib\":$N_MEM,\"data_gib\":$N_DATA}"
+        node_raid "$nid"
+        log "$(printf '  create %-16s %-6s %-15s %2s vCPU %6s MiB  data %sx%sG (%s)  %s' "$host" "$N_ROLE" "${ip:--}" \
+            "$N_VCPUS" "$N_MEM" "$N_DISKS" "$N_DATA" "$N_LAYOUT" "$BOOT_MODE")"
+        create+="${create:+,}{\"name\":$(jstr "$host"),\"role\":$(jstr "$N_ROLE"),\"ha_mode\":$(jstr "$N_HA"),\"ip\":$(jstr "$ip"),\"mac\":$(jstr "$(node_mac "$nid")"),\"vcpus\":$N_VCPUS,\"memory_mib\":$N_MEM,\"data_gib\":$N_DATA,\"data_disks\":$N_DISKS,\"raid\":$(jstr "$N_RAID"),\"layout\":$(jstr "$N_LAYOUT")}"
     done
     PLAN_JSON="\"remove\":$(cleanup_targets_json),\"create\":[$create],\"firmware\":$(jstr "$BOOT_MODE"),\"image\":$(image_json)"
 }
@@ -1536,6 +1633,7 @@ main() {
         exit "$crc"
     fi
 
+    [[ "$CHECK_ONLY" == "true" ]] || check_data_disks
     if [[ "$DRY_RUN" != "true" && "$CHECK_ONLY" != "true" ]]; then
         if ! is_pve || [[ -z "$(pve_vmid "$(pve_template_name)")" ]]; then
             [[ -f "$HSIMAGE" ]] || { err "HS image missing: $HSIMAGE"; exit 1; }
